@@ -41,6 +41,8 @@ Var DesktopCheckbox
 Var OwnsRegistration
 Var AppMutexHandle
 Var InstallerMutexHandle
+Var WaitPid
+Var RelaunchApp
 
 !define MUI_ICON "${ICON_FILE}"
 !define MUI_UNICON "${ICON_FILE}"
@@ -75,6 +77,8 @@ Page custom OptionsPageCreate OptionsPageLeave
 
 !macro DefineApplicationMutex Prefix
 Function ${Prefix}AcquireApplicationMutex
+  StrCpy $2 0
+retry_mutex:
   ; Hold the application's existing mutex during file changes. This also closes
   ; the race where the user launches Screen after the initial running check.
   System::Call 'kernel32::CreateMutexW(p 0, i 0, w "${APP_MUTEX}") p.r0 ?e'
@@ -83,6 +87,12 @@ Function ${Prefix}AcquireApplicationMutex
   ${OrIf} $1 == 183
     ${If} $0 != 0
       System::Call 'kernel32::CloseHandle(p r0)'
+    ${EndIf}
+    ${If} $WaitPid != ""
+    ${AndIf} $2 < 20
+      IntOp $2 $2 + 1
+      Sleep 250
+      Goto retry_mutex
     ${EndIf}
     !insertmacro VisibleError "Flick 正在运行，或无法确认程序已退出。请先保存录屏并从系统托盘退出 Flick，然后重试。程序文件未修改。"
     SetErrorLevel 2
@@ -106,6 +116,8 @@ Function .onInit
   SetRegView 64
   StrCpy $AppMutexHandle 0
   StrCpy $DesktopShortcut ${BST_CHECKED}
+  StrCpy $WaitPid ""
+  StrCpy $RelaunchApp 0
   ${IfNot} ${IsNativeAMD64}
     !insertmacro VisibleError "此安装包仅支持 Windows 10 / Windows 11 x64。"
     SetErrorLevel 1
@@ -127,18 +139,30 @@ Function .onInit
     Quit
   ${EndIf}
   StrCpy $InstallerMutexHandle $0
-  ; Give early feedback without holding Screen's mutex while the user reads UI.
-  Call AcquireApplicationMutex
-  Call ReleaseApplicationMutex
-  ReadRegStr $ExistingInstall HKCU "${UNINSTALL_KEY}" "InstallLocation"
-  ${If} $ExistingInstall != ""
-    StrCpy $INSTDIR $ExistingInstall
-  ${EndIf}
   ${GetParameters} $0
   StrCpy $1 ""
   ${GetOptions} $0 "/DESKTOP=" $1
   ${If} $1 == "0"
     StrCpy $DesktopShortcut ${BST_UNCHECKED}
+  ${EndIf}
+  StrCpy $1 ""
+  ${GetOptions} $0 "/WAITPID=" $1
+  ${If} $1 != ""
+    StrCpy $WaitPid $1
+  ${EndIf}
+  StrCpy $1 ""
+  ${GetOptions} $0 "/RELAUNCH=" $1
+  ${If} $1 == "1"
+    StrCpy $RelaunchApp 1
+  ${EndIf}
+  ${If} $WaitPid == ""
+    ; Give early feedback without holding Screen's mutex while the user reads UI.
+    Call AcquireApplicationMutex
+    Call ReleaseApplicationMutex
+  ${EndIf}
+  ReadRegStr $ExistingInstall HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  ${If} $ExistingInstall != ""
+    StrCpy $INSTDIR $ExistingInstall
   ${EndIf}
 FunctionEnd
 
@@ -211,19 +235,44 @@ Function OptionsPageLeave
   ${NSD_GetState} $DesktopCheckbox $DesktopShortcut
 FunctionEnd
 
+Function WaitForParentProcess
+  ${If} $WaitPid == ""
+  ${OrIf} $WaitPid == "0"
+    Return
+  ${EndIf}
+  DetailPrint "正在等待原 Flick 进程退出..."
+  ; SYNCHRONIZE = 0x00100000. Wait up to 30 seconds for a clean exit; never terminate.
+  System::Call 'kernel32::OpenProcess(i 0x00100000, i 0, i $WaitPid) p.r0'
+  ${If} $0 != 0
+    System::Call 'kernel32::WaitForSingleObject(p r0, i 30000)'
+    System::Call 'kernel32::CloseHandle(p r0)'
+  ${EndIf}
+  Sleep 350
+FunctionEnd
+
 !macro DefineLockCheck Prefix
 Function ${Prefix}CheckFileUnlocked
   Exch $0
   Push $1
+  Push $2
   IfFileExists "$0" 0 unlocked
+  StrCpy $2 0
+retry_lock:
   System::Call 'kernel32::CreateFileW(w r0, i 0xC0000000, i 0, p 0, i 3, i 0x80, p 0) p.r1'
   ${If} $1 == -1
+    ${If} $WaitPid != ""
+    ${AndIf} $2 < 20
+      IntOp $2 $2 + 1
+      Sleep 250
+      Goto retry_lock
+    ${EndIf}
     !insertmacro VisibleError "安装文件正在使用或无法写入。请关闭 Flick 及使用此安装目录的程序后重试。"
     SetErrorLevel 2
     Abort
   ${EndIf}
   System::Call 'kernel32::CloseHandle(p r1)'
 unlocked:
+  Pop $2
   Pop $1
   Pop $0
 FunctionEnd
@@ -257,6 +306,7 @@ Function MigrateExistingStartup
 FunctionEnd
 
 Section "Flick" MainSection
+  Call WaitForParentProcess
   Call AcquireApplicationMutex
   Call ValidateInstallDirectory
   !insertmacro CheckPayloadLocks ""
@@ -304,8 +354,11 @@ installed:
 SectionEnd
 
 Function .onInstSuccess
-  ; Release before the finish-page Launch action, so the new app can start.
+  ; Release before the finish-page Launch action or silent relaunch, so the new app can start.
   Call ReleaseApplicationMutex
+  ${If} $RelaunchApp == 1
+    Exec '"$INSTDIR\Screen.exe" --restarted --startup'
+  ${EndIf}
   SetErrorLevel 0
 FunctionEnd
 
@@ -322,6 +375,7 @@ Function un.onInit
   SetShellVarContext current
   SetRegView 64
   StrCpy $AppMutexHandle 0
+  StrCpy $WaitPid ""
   StrCpy $OwnsRegistration 0
   ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
   ${If} $0 == $INSTDIR

@@ -10,20 +10,19 @@
 
 **[获取最新稳定版](https://github.com/Fahaxiki123/Screen/releases/latest)** · [全部版本](https://github.com/Fahaxiki123/Screen/releases)
 
-截至 **2026-11-28** 最新发布版本：**2.0.4**。以下程序包、校验文件和源码均对应 `v2.0.4`；后续升级使用上方最新稳定版入口。
+截至 **2026-12-07** 最新发布版本：**2.0.5**。以下程序包、校验文件和源码均对应 `v2.0.5`；后续升级使用上方最新稳定版入口。
 
-**[下载 2.0.4 Windows x64 安装包（.exe）](https://github.com/Fahaxiki123/Screen/releases/download/v2.0.4/Flick-2.0.4-win-x64-Setup.exe)** · [版本说明](https://github.com/Fahaxiki123/Screen/releases/tag/v2.0.4) · [SHA-256 校验文件](https://github.com/Fahaxiki123/Screen/releases/download/v2.0.4/SHA256SUMS.txt) · [同版本源码](https://github.com/Fahaxiki123/Screen/tree/v2.0.4)
+**[下载 2.0.5 Windows x64 安装包（.exe）](https://github.com/Fahaxiki123/Screen/releases/download/v2.0.5/Flick-2.0.5-win-x64-Setup.exe)** · [版本说明](https://github.com/Fahaxiki123/Screen/releases/tag/v2.0.5) · [SHA-256 校验文件](https://github.com/Fahaxiki123/Screen/releases/download/v2.0.5/SHA256SUMS.txt) · [同版本源码](https://github.com/Fahaxiki123/Screen/tree/v2.0.5)
 
-离线安装包支持 Windows 10 21H2（19044）及更新版本的 Windows 10 / Windows 11 x64，已完整自包含 .NET Desktop Runtime、Visual C++ 运行库、本地 PaddleOCR 模型与 FFmpeg，无需管理员权限。原有 `%LOCALAPPDATA%\Screen` 设置与 Windows 凭据管理器中的 API 密钥完全保留兼容。更新前请完成截图或录屏并从托盘退出旧版程序。
+离线安装包支持 Windows 10 21H2（19044）及更新版本的 Windows 10 / Windows 11 x64，已完整自包含 .NET Desktop Runtime、Visual C++ 运行库、本地 PaddleOCR 模型与 FFmpeg，无需管理员权限。原有 `%LOCALAPPDATA%\Screen` 设置与 Windows 凭据管理器中的 API 密钥完全保留兼容。已安装 2.0.5 及以上版本后，可直接在托盘菜单或设置页点击「检查更新」完成校验与原地静默升级。
 
-### 2.0.4 主要更新
+### 2.0.5 主要更新
 
-- **开机并行自启，不再被其他开机项排队阻塞**：开机自启升级为当前用户任务计划程序登录任务（`Flick-AutoStart-<SID>`，`Normal` 优先级、无 72 小时自动终止限制），自动迁移并清理旧 `HKCU\Run` 启动项，同时尊重任务管理器/任务计划程序的手动禁用设置；卸载时同步清理登录任务。
-- **开机进桌面即可秒按快捷键截图**：移除截图遮罩层对未签名图标程序集的隐式依赖，开机就绪后立即预热微软签名 GDI 截屏通道与真实遮罩窗口；在 Windows 11 智能应用控制评估模式下刚进桌面按快捷键也能直接弹出截图框，后台由独立短生命周期子进程无阻塞分阶段预热 DXGI 后自动切回主通道。
-- **显著加快首次翻译与文字识别**：后台独立子进程预热 OCR 托管程序集（不常驻加载 400 MB 模型，保持低空闲内存），避免加载器锁阻塞主界面与快捷键；点击顶部模式栏「提取文字」或「翻译」时按需提前初始化本地 PP-OCRv6 引擎。
-- **全局快捷键容错与锁屏恢复**：启动注册快捷键失败时自动静默重试，锁屏解锁或切换控制台时自动释放陈旧 DXGI 会话、刷新低级键盘钩子并恢复快捷键，并补充启动、预热与分阶段截图耗时诊断日志。
+- **重塑托盘右键菜单与极速磁吸悬停**：移除鼠标悬停误触发的蓝色焦点框以及悬停条投影穿透造成的脏灰模糊块，换装无阴影、无拉伸变形的临界阻尼闭式磁吸滑块（60Hz–300Hz 显示器响应一致）；统一像素级清晰文字渲染、三组清晰分区、垂直居中快捷键，以及「退出」项悬停柔和危险红反馈。
+- **新增应用内自动检查更新与静默原地升级**：接入 GitHub Releases 正式版检测（API 限流时自动回退网页重定向）、受信任 HTTPS 域名白名单逐跳校验与流式 SHA-256 完整性校验；支持启动后每 24 小时静默检查、可点击托盘新版本通知、托盘菜单版本徽章、设置页「启动与更新」开关与更新弹窗，支持忽略指定版本与录屏进行中安全拦截。
+- **NSIS 安装包支持静默原地升级与自动拉起**：新增 `/WAITPID=` 与 `/RELAUNCH=` 参数，温和等待旧版进程自然退出并释放单实例互斥锁后再覆盖文件，升级完成后自动拉起新版 Flick，完整保留原有配置与凭据。
 
-上一版更新见 [Flick 2.0.3 发布说明](https://github.com/Fahaxiki123/Screen/releases/tag/v2.0.3)。
+上一版更新见 [Flick 2.0.4 发布说明](https://github.com/Fahaxiki123/Screen/releases/tag/v2.0.4)。
 
 ## 已实现的功能
 
@@ -37,6 +36,7 @@
 - 原位译文按识别位置覆盖，可对照原文、复制译文、切回卡片查看，并将当前显示画面复制、保存 PNG 或贴图。
 - 单显示器或跨显示器区域录屏、暂停恢复、系统声/麦克风、点击效果、MP4 / GIF、录后预览与时长裁切。
 - 热键、启动项与保存目录设置。
+- 应用内检查更新、SHA-256 完整性校验与静默原地升级。
 
 原位翻译通过局部底色覆盖文字，复杂图片背景可能出现覆盖痕迹，过长译文会缩小字号。单显示器录屏走 DXGI，要求 SDR。跨显示器选区按桌面物理像素采集，显示器布局中的空白区域填黑。当前翻译提供方以上述列表为准，本地 OCR 模型随项目提供。
 
@@ -49,11 +49,11 @@
 - Git 和 Git LFS，FFmpeg 二进制通过 Git LFS 保存。
 - 构建安装包时另需 PowerShell 7 和 NSIS 3.12。
 
-复现上方 2.0.4 版本时，使用同版本标签检出。在用于存放项目的父目录中执行以下命令；持续开发可另行使用 `main` 分支。
+复现上方 2.0.5 版本时，使用同版本标签检出。在用于存放项目的父目录中执行以下命令；持续开发可另行使用 `main` 分支。
 
 ```powershell
 git lfs install
-git clone --branch v2.0.4 --single-branch https://github.com/Fahaxiki123/Screen.git 开发工程
+git clone --branch v2.0.5 --single-branch https://github.com/Fahaxiki123/Screen.git 开发工程
 Set-Location 开发工程
 git lfs pull
 ```

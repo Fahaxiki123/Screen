@@ -75,6 +75,31 @@ internal sealed class SettingsViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
+    public bool AutoCheckForUpdates
+    {
+        get => _settings.AutoCheckForUpdates;
+        set
+        {
+            if (_settings.AutoCheckForUpdates == value)
+            {
+                return;
+            }
+            _settings.AutoCheckForUpdates = value;
+            OnPropertyChanged();
+            QueueSave();
+        }
+    }
+
+    public void SyncAutoCheckForUpdates(bool enabled)
+    {
+        if (_settings.AutoCheckForUpdates == enabled)
+        {
+            return;
+        }
+        _settings.AutoCheckForUpdates = enabled;
+        OnPropertyChanged(nameof(AutoCheckForUpdates));
+    }
+
     // ---------- Hot keys ----------
     public bool PreferScreenHotKeys
     {
@@ -587,6 +612,7 @@ internal sealed class SettingsViewModel : INotifyPropertyChanged, IDisposable
                     TranslationCredentialStore.BindLegacyKeys(_credentials, latest.Translation);
                 }
                 latest.StartWithWindows = _settings.StartWithWindows;
+                latest.AutoCheckForUpdates = _settings.AutoCheckForUpdates;
                 latest.HotKey = _settings.HotKey;
                 latest.PreferScreenHotKeys = _settings.PreferScreenHotKeys;
                 latest.ClickThroughRecoveryHotKey = _settings.ClickThroughRecoveryHotKey;

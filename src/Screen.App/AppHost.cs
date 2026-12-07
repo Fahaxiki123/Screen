@@ -1,5 +1,7 @@
 using System.Drawing;
+using System.Globalization;
 using System.Net.Http;
+using System.Text;
 using System.Windows;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -10,9 +12,13 @@ namespace Screen.App;
 
 internal sealed class AppHost : IDisposable
 {
+    private static readonly CompositeFormat TrayBalloonTitleFormat =
+        CompositeFormat.Parse(UpdateStrings.TrayBalloonTitleFormat);
+
     private readonly JsonSettingsStore _settingsStore = new();
     private readonly CredentialService _credentialService = new();
     private readonly StartupService _startupService = new();
+    private readonly GitHubAppUpdateService _updateService;
     private readonly HotKeyWindow _hotKeyWindow;
     private readonly Forms.NotifyIcon _notifyIcon = new();
     private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(90) };
@@ -25,6 +31,9 @@ internal sealed class AppHost : IDisposable
     private AppSettings _settings;
     private Icon? _trayIcon;
     private SettingsWindow? _settingsWindow;
+    private UpdateDialog? _updateDialog;
+    private AppReleaseInfo? _availableUpdate;
+    private bool _updateBalloonActive;
     private TrayMenuWindow? _trayMenu;
     private readonly Forms.ContextMenuStrip _trayAnchor = new();
     private readonly CancellationTokenSource _lifetime = new();
@@ -54,6 +63,7 @@ internal sealed class AppHost : IDisposable
             _settingsLoadFailed = true;
             SimpleLogger.LogWarning($"Settings load failed, using defaults: {exception.Message}");
         }
+        _updateService = new GitHubAppUpdateService(_settingsStore);
         _hotKeyWindow = new HotKeyWindow();
         _captureService = new HybridScreenCaptureService(deferPrimaryUntilWarmed: true);
         _pinWindowManager = new PinWindowManager();
@@ -85,11 +95,22 @@ internal sealed class AppHost : IDisposable
             {
                 SimpleLogger.LogWarning($"Recording temp cleanup skipped: {exception.Message}");
             }
+            _updateService.CleanupStaleDownloads();
         });
         _trayIcon = ScreenIconFactory.CreateTrayIcon();
         _notifyIcon.Icon = _trayIcon;
         _notifyIcon.Text = $"Flick — {_settings.HotKey} 截图";
         _notifyIcon.Visible = true;
+        _notifyIcon.BalloonTipClicked += (_, _) =>
+        {
+            if (!_updateBalloonActive || _exiting)
+            {
+                return;
+            }
+            _updateBalloonActive = false;
+            Application.Current?.Dispatcher.BeginInvoke(new Action(() => OpenUpdateDialog(_availableUpdate)));
+        };
+        _notifyIcon.BalloonTipClosed += (_, _) => _updateBalloonActive = false;
         _notifyIcon.DoubleClick += async (_, _) =>
         {
             if (_pinWindowManager.HasClickThroughWindows)
@@ -131,6 +152,7 @@ internal sealed class AppHost : IDisposable
         SystemEvents.SessionSwitch += OnSessionSwitch;
         _sessionEventsAttached = true;
         _ = WarmUpAfterStartupAsync(_lifetime.Token);
+        _ = RunBackgroundUpdateCheckAsync(_lifetime.Token);
         _notifyIcon.Text = $"Flick — {_settings.HotKey} 截图";
         // WinForms delivers shell menu requests (including keyboard activation) through Opening.
         _trayAnchor.Opening += (_, e) =>
@@ -331,6 +353,7 @@ internal sealed class AppHost : IDisposable
                 await _coordinator.StartCaptureAsync("tray-menu");
         }, capturesDesktop: true);
         menu.AddItem("录屏", _settings.RecordHotKey, "video", StartRecordingSelectionAsync, capturesDesktop: true);
+        menu.AddSeparator();
         menu.AddItem("解除全部贴图穿透", _settings.ClickThroughRecoveryHotKey, "cursor", () =>
         {
             RecoverClickThrough(showConfirmation: false);
@@ -347,8 +370,17 @@ internal sealed class AppHost : IDisposable
             OpenSettings();
             return Task.CompletedTask;
         });
-        menu.AddSeparator();
-        menu.AddItem("退出", "", "close", ExitAsync);
+        menu.AddItem(
+            UpdateStrings.TrayMenuCheckForUpdates,
+            "",
+            "update",
+            () =>
+            {
+                OpenUpdateDialog(_availableUpdate);
+                return Task.CompletedTask;
+            },
+            badge: _availableUpdate is { } available ? $"v{available.Version}" : null);
+        menu.AddItem("退出", "", "close", ExitAsync, isDanger: true);
         _trayMenu = menu;
         menu.Closed += (_, _) => _trayMenu = null;
         NativeMethods.TryGetPhysicalCursorPosition(out var anchor);
@@ -420,7 +452,10 @@ internal sealed class AppHost : IDisposable
             hotKey => _hotKeyWindow.RegisterCaptureHotKey(hotKey),
             hotKey => _hotKeyWindow.RegisterClickThroughRecoveryHotKey(hotKey),
             hotKey => _hotKeyWindow.RegisterRecordHotKey(hotKey),
-            _hotKeyWindow.TrySetPriority);
+            _hotKeyWindow.TrySetPriority,
+            updateService: _updateService,
+            availableUpdate: _availableUpdate,
+            openUpdateDialog: owner => OpenUpdateDialog(_availableUpdate, owner));
         _settingsWindow = window;
         _hotKeyWindow.TryCaptureInEditor = window.TryCaptureRegisteredHotKey;
         try
@@ -653,6 +688,113 @@ internal sealed class AppHost : IDisposable
         }
     }
 
+    private void OpenUpdateDialog(AppReleaseInfo? initialRelease = null, Window? owner = null)
+    {
+        if (_exiting)
+        {
+            return;
+        }
+        if (_updateDialog is { } existing)
+        {
+            existing.Activate();
+            return;
+        }
+
+        UpdateDialog? dialog = null;
+        var viewModel = new UpdateDialogViewModel(
+            _updateService,
+            initialRelease: initialRelease,
+            confirmBeforeInstallAsync: () => Task.FromResult(!_recordingFlowActive && _recordingController is null),
+            requestShutdownAsync: async () =>
+            {
+                dialog?.Close();
+                _settingsWindow?.Close();
+                await ExitAsync();
+            },
+            relaunchAfterInstall: true);
+
+        viewModel.VersionSkipped += _ =>
+        {
+            _availableUpdate = null;
+            _settingsWindow?.UpdateAvailableRelease(null);
+        };
+        viewModel.UpdateStateChanged += release =>
+        {
+            _availableUpdate = release is not null && !_updateService.IsVersionSkipped(release.Version)
+                ? release
+                : null;
+            _settingsWindow?.UpdateAvailableRelease(_availableUpdate);
+        };
+
+        dialog = new UpdateDialog(viewModel);
+        _updateDialog = dialog;
+        dialog.Closed += (_, _) => _updateDialog = null;
+        if (owner is not null)
+        {
+            dialog.Owner = owner;
+            dialog.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            dialog.ShowDialog();
+        }
+        else
+        {
+            dialog.Show();
+            dialog.Activate();
+        }
+    }
+
+    private async Task RunBackgroundUpdateCheckAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            // 等待开机预热完成后再做静默检查，避免与首次截图争抢网络或启动资源。
+            await Task.Delay(TimeSpan.FromSeconds(3.5), cancellationToken).ConfigureAwait(false);
+            if (_exiting || cancellationToken.IsCancellationRequested
+                || !_updateService.ShouldCheckAutomatically(DateTimeOffset.UtcNow))
+            {
+                return;
+            }
+
+            var result = await _updateService.CheckForUpdatesAsync(isAutomatic: true, cancellationToken).ConfigureAwait(false);
+            if (_exiting
+                || cancellationToken.IsCancellationRequested
+                || result.Status != UpdateCheckStatus.UpdateAvailable
+                || result.Release is not { } release
+                || _updateService.IsVersionSkipped(release.Version))
+            {
+                return;
+            }
+
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher is null || dispatcher.HasShutdownStarted)
+            {
+                return;
+            }
+
+            _ = dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_exiting)
+                {
+                    return;
+                }
+                _availableUpdate = release;
+                _settingsWindow?.UpdateAvailableRelease(release);
+                _updateBalloonActive = true;
+                _notifyIcon.ShowBalloonTip(
+                    6000,
+                    string.Format(CultureInfo.CurrentCulture, TrayBalloonTitleFormat, release.Version),
+                    UpdateStrings.TrayBalloonBody,
+                    Forms.ToolTipIcon.Info);
+            }));
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception)
+        {
+            SimpleLogger.LogWarning($"Background update check skipped: {exception.Message}");
+        }
+    }
+
     public void Dispose()
     {
         _exiting = true;
@@ -664,6 +806,7 @@ internal sealed class AppHost : IDisposable
         }
         _recordingController?.Dispose();
         _recordingController = null;
+        _updateDialog?.Close();
         _trayMenu?.Close();
         _notifyIcon.ContextMenuStrip = null;
         _trayAnchor.Dispose();
@@ -674,6 +817,7 @@ internal sealed class AppHost : IDisposable
         _pinWindowManager.CloseAll();
         _captureService.Dispose();
         _ocrEngine.Dispose();
+        _updateService.Dispose();
         _httpClient.Dispose();
         _lifetime.Dispose();
     }

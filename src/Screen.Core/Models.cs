@@ -288,6 +288,9 @@ public sealed class AppSettings
     public OcrProfile Ocr { get; set; } = new();
     public RecordingProfile Recording { get; set; } = new();
     public bool StartWithWindows { get; set; }
+    public bool AutoCheckForUpdates { get; set; } = true;
+    public DateTimeOffset? LastUpdateCheckUtc { get; set; }
+    public string? SkippedUpdateVersion { get; set; }
     public string SaveDirectory { get; set; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Screenshots");
     public TranslationProfile Translation { get; set; } = new(

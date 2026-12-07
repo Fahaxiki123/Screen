@@ -11,10 +11,13 @@ public partial class SettingsWindow
     private FrameworkElement BuildGeneralPage()
     {
         var page = new StackPanel();
-        AddGroup(page, "启动", out var startup);
+        AddGroup(page, "启动与更新", out var startup);
         AddSettingRow(startup, LucideIconKind.Settings2, "登录 Windows 后自动启动",
             "登录时并行启动到系统托盘，避免被其他开机项排队阻塞",
             CreateBoundToggle(nameof(SettingsViewModel.StartWithWindows)));
+        AddSettingRow(startup, LucideIconKind.Download, UpdateStrings.AutoCheckLabel,
+            UpdateStrings.AutoCheckDescription,
+            CreateBoundToggle(nameof(SettingsViewModel.AutoCheckForUpdates)));
 
         AddGroup(page, "运行状态与版本", out var status);
         AddSettingRow(status, LucideIconKind.Check, "本地 OCR 引擎",
@@ -22,9 +25,27 @@ public partial class SettingsWindow
                 ? "PP-OCRv6 轻量模型已安装就绪，首次识别时自动载入"
                 : "本地 OCR 模型缺失，可重新安装 Flick 恢复",
             CreateStatusBadge(_localOcrReady ? "已就绪" : "模型缺失", _localOcrReady));
+        var versionControl = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        versionControl.Children.Add(CreateVersionBadge(_versionLabel));
+        if (_openUpdateDialog is not null)
+        {
+            _checkUpdatesButton = CreateSecondaryButton("检查更新");
+            _checkUpdatesButton.Margin = new Thickness(8, 0, 0, 0);
+            _checkUpdatesButton.Click += (_, _) =>
+            {
+                _viewModel.SaveNow();
+                _openUpdateDialog(this);
+            };
+            RefreshUpdateButtonLabel();
+            versionControl.Children.Add(_checkUpdatesButton);
+        }
         AddSettingRow(status, LucideIconKind.Clock, "Flick 版本",
             "所有设置修改实时生效并自动保存",
-            CreateVersionBadge(_versionLabel));
+            versionControl);
         return page;
     }
 

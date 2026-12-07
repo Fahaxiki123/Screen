@@ -49,6 +49,12 @@ public partial class SettingsWindow : Window
     private StackPanel? _aiAdvancedSection;
     private StackPanel? _racingRows;
 
+    // 应用内更新入口回调与状态按钮。
+    private readonly IAppUpdateService? _updateService;
+    private readonly Action<Window>? _openUpdateDialog;
+    private AppReleaseInfo? _availableUpdate;
+    private Button? _checkUpdatesButton;
+
     internal SettingsWindow(
         JsonSettingsStore store,
         ICredentialStore credentials,
@@ -57,7 +63,10 @@ public partial class SettingsWindow : Window
         Func<string, bool>? registerRecoveryHotKey = null,
         Func<string, bool>? registerRecordHotKey = null,
         Func<bool, bool>? setHotKeyPriority = null,
-        ITranslationProvider? translationTestProvider = null)
+        ITranslationProvider? translationTestProvider = null,
+        IAppUpdateService? updateService = null,
+        AppReleaseInfo? availableUpdate = null,
+        Action<Window>? openUpdateDialog = null)
     {
         InitializeComponent();
         if (translationTestProvider is null)
@@ -70,6 +79,13 @@ public partial class SettingsWindow : Window
         _registerCaptureHotKey = registerCaptureHotKey;
         _registerRecoveryHotKey = registerRecoveryHotKey;
         _registerRecordHotKey = registerRecordHotKey;
+        _updateService = updateService;
+        _availableUpdate = availableUpdate;
+        _openUpdateDialog = openUpdateDialog;
+        if (_updateService is not null)
+        {
+            _updateService.AutoCheckEnabledChanged += OnExternalAutoCheckChanged;
+        }
 
         var version = typeof(SettingsWindow).Assembly.GetName().Version;
         _versionLabel = version is null ? "本地构建" : $"v{version.ToString(3)}";
@@ -285,8 +301,41 @@ public partial class SettingsWindow : Window
         }
     }
 
+    internal void UpdateAvailableRelease(AppReleaseInfo? release)
+    {
+        _availableUpdate = release;
+        RefreshUpdateButtonLabel();
+    }
+
+    private void RefreshUpdateButtonLabel()
+    {
+        if (_checkUpdatesButton is null)
+        {
+            return;
+        }
+        _checkUpdatesButton.Content = _availableUpdate is { } release
+            ? $"更新至 v{release.Version}"
+            : "检查更新";
+    }
+
+    private void OnExternalAutoCheckChanged(bool enabled)
+    {
+        if (Dispatcher.CheckAccess())
+        {
+            _viewModel.SyncAutoCheckForUpdates(enabled);
+        }
+        else
+        {
+            _ = Dispatcher.BeginInvoke(new Action(() => _viewModel.SyncAutoCheckForUpdates(enabled)));
+        }
+    }
+
     private void OnClosed(object? sender, EventArgs e)
     {
+        if (_updateService is not null)
+        {
+            _updateService.AutoCheckEnabledChanged -= OnExternalAutoCheckChanged;
+        }
         EndHotKeyCapture();
         foreach (var group in _navGroups.Values)
             group.Dispose();

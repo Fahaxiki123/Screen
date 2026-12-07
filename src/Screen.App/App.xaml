@@ -172,12 +172,12 @@
 
       <Style x:Key="TrayMenuItemStyle" TargetType="Button">
         <Setter Property="Foreground" Value="{DynamicResource Brush.TextPrimary}" />
-        <Setter Property="FocusVisualStyle" Value="{StaticResource ThemeFocusVisualStyle}" />
+        <Setter Property="FocusVisualStyle" Value="{x:Null}" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Template">
           <Setter.Value>
             <ControlTemplate TargetType="Button">
-              <Border Background="Transparent" Padding="11,0">
+              <Border Background="Transparent" Padding="10,0">
                 <ContentPresenter VerticalAlignment="Center" />
               </Border>
             </ControlTemplate>
