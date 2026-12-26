@@ -2,6 +2,7 @@ using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Windows;
 using Microsoft.Win32;
+using Screen.Core;
 
 namespace Screen.App;
 
@@ -28,17 +29,15 @@ internal sealed partial class RecordingPreviewWindow
             FileName = Path.GetFileNameWithoutExtension(_savedPath)
                        + (_timeline.IsTrimmed ? "-裁切" : string.Empty)
         };
-        if (dialog.ShowDialog(this) != true)
+        if (dialog.ShowDialog(this) != true || _closed || !_actions.TryBegin(RecordingPreviewAction.Save))
         {
             return;
         }
-        if (sender is Button button)
-        {
-            button.IsEnabled = false;
-        }
-        SetStatus(_timeline.IsTrimmed ? "正在裁切导出…" : "正在导出…");
         try
         {
+            if (sender is Button button)
+                button.IsEnabled = false;
+            SetStatus(_timeline.IsTrimmed ? "正在裁切导出…" : "正在导出…");
             var destination = dialog.FileName;
             var format = Path.GetExtension(destination).ToLowerInvariant() switch
             {
@@ -88,6 +87,7 @@ internal sealed partial class RecordingPreviewWindow
         }
         finally
         {
+            _actions.End(RecordingPreviewAction.Save);
             if (sender is Button restore)
             {
                 restore.IsEnabled = true;
@@ -97,17 +97,15 @@ internal sealed partial class RecordingPreviewWindow
 
     private async void CopyToClipboard(object sender, RoutedEventArgs e)
     {
-        if (!_loaded || _closed)
+        if (!_loaded || _closed || !_actions.TryBegin(RecordingPreviewAction.Copy))
         {
             return;
-        }
-        if (sender is Button button)
-        {
-            button.IsEnabled = false;
         }
         string? pendingCopy = null;
         try
         {
+            if (sender is Button button)
+                button.IsEnabled = false;
             var token = _exportLifetime.Token;
             var trimmed = _timeline.IsTrimmed;
             SetStatus(_exportFormat == RecordingExportFormat.Gif ? "正在导出 GIF…" : "正在复制…");
@@ -137,6 +135,7 @@ internal sealed partial class RecordingPreviewWindow
         }
         finally
         {
+            _actions.End(RecordingPreviewAction.Copy);
             if (pendingCopy != null)
                 RecordingFileStore.DeleteFileQuietly(pendingCopy);
             if (sender is Button restore)

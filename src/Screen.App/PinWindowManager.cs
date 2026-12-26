@@ -11,7 +11,7 @@ using Screen.Core;
 
 namespace Screen.App;
 
-internal sealed class PinWindowManager : IPinWindowManager
+internal sealed class PinWindowManager(JsonSettingsStore? settings = null) : IPinWindowManager
 {
     private readonly List<PinWindow> _windows = [];
 
@@ -21,7 +21,7 @@ internal sealed class PinWindowManager : IPinWindowManager
 
     public void Pin(PixelBuffer image, PixelRect sourceBounds)
     {
-        var window = new PinWindow(image, sourceBounds);
+        var window = new PinWindow(image, sourceBounds, settings);
         window.Closed += (_, _) => _windows.Remove(window);
         window.ClickThroughChanged += enabled =>
         {
@@ -30,8 +30,8 @@ internal sealed class PinWindowManager : IPinWindowManager
                 ClickThroughEnabled?.Invoke(this, EventArgs.Empty);
             }
         };
-        _windows.Add(window);
         window.Show();
+        _windows.Add(window);
     }
 
     public void DisableClickThroughForAll()
@@ -55,6 +55,9 @@ internal sealed class PinWindow : Window
 {
     private const int MinimumZoomedLongSide = 40;
     private readonly PixelRect _sourceBounds;
+    private readonly PixelBuffer _original;
+    private readonly JsonSettingsStore? _settings;
+    private bool _saving;
     private readonly WpfPath _outline;
     private readonly WpfPath _chosenOutline = new() { IsHitTestVisible = false };
     private readonly Grid _surfaceHost;
@@ -80,8 +83,10 @@ internal sealed class PinWindow : Window
     private bool _clickThrough;
     private double _zoom = 1;
 
-    public PinWindow(PixelBuffer buffer, PixelRect sourceBounds)
+    public PinWindow(PixelBuffer buffer, PixelRect sourceBounds, JsonSettingsStore? settings = null)
     {
+        _original = buffer;
+        _settings = settings;
         _sourceBounds = sourceBounds;
         Title = "Flick 贴图";
         WindowStyle = WindowStyle.None;
@@ -161,7 +166,7 @@ internal sealed class PinWindow : Window
         var hitSurface = new WpfPath { Fill = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)) };
         _surfaceHost = new Grid
         {
-            ContextMenu = BuildContextMenu(buffer),
+            ContextMenu = BuildContextMenu(),
             Children = { hitSurface, _artwork, _closeButton }
         };
         _surfaceHost.SizeChanged += (_, e) =>
@@ -187,6 +192,7 @@ internal sealed class PinWindow : Window
         };
         DpiChanged += (_, _) => Dispatcher.BeginInvoke(new Action(KeepPhysicalImageSize));
         PreviewMouseLeftButtonDown += OnMouseLeftButtonDown;
+        PreviewKeyDown += OnPinKeyDown;
         PreviewMouseMove += OnMouseMove;
         PreviewMouseLeftButtonUp += (_, _) => EndDrag();
         LostMouseCapture += (_, _) => _dragging = false;
@@ -393,12 +399,23 @@ internal sealed class PinWindow : Window
         SetImageBounds(handle, x, y, Math.Max(1, (int)Math.Round(_sourceBounds.Width * _zoom)),
             Math.Max(1, (int)Math.Round(_sourceBounds.Height * _zoom)), dpi);
 
-    private ContextMenu BuildContextMenu(PixelBuffer buffer)
+    private ContextMenu BuildContextMenu()
     {
         var menu = new ContextMenu();
         menu.SetResourceReference(BackgroundProperty, "Brush.Surface");
         menu.SetResourceReference(ForegroundProperty, "Brush.TextPrimary");
         menu.SetResourceReference(BorderBrushProperty, "Brush.Border");
+        var copy = new MenuItem { Header = "复制原图", InputGestureText = "Ctrl+C" };
+        copy.Click += (_, _) => CopyImage();
+        var save = new MenuItem { Header = "保存为 PNG", InputGestureText = "Ctrl+S" };
+        save.Click += async (_, _) => await SaveImageAsync();
+        var reset = new MenuItem { Header = "恢复原始大小", InputGestureText = "Ctrl+0" };
+        reset.Click += (_, _) => ZoomTo(1);
+        menu.Opened += (_, _) =>
+        {
+            reset.IsEnabled = Math.Abs(_zoom - 1) > 0.0001;
+            save.IsEnabled = !_saving;
+        };
         var opacity = new MenuItem { Header = "透明度" };
         foreach (var value in new[] { 100, 80, 60, 40, 20 })
         {
@@ -422,36 +439,15 @@ internal sealed class PinWindow : Window
         var through = new MenuItem { Header = "鼠标穿透（从托盘恢复）", IsCheckable = true };
         _clickThroughMenuItem = through;
         through.Click += (_, _) => SetClickThrough(through.IsChecked);
-        var save = new MenuItem { Header = "保存为 PNG" };
-        save.Click += (_, _) =>
-        {
-            var dialog = new Microsoft.Win32.SaveFileDialog
-            {
-                Title = "保存贴图",
-                Filter = "PNG 图片 (*.png)|*.png",
-                DefaultExt = ".png",
-                AddExtension = true,
-                FileName = $"Screenshot-{DateTime.Now:yyyyMMdd-HHmmss}.png"
-            };
-            if (dialog.ShowDialog(this) == true)
-            {
-                try
-                {
-                    BitmapUtilities.SavePng(buffer, dialog.FileName);
-                }
-                catch (Exception ex)
-                {
-                    SimpleLogger.LogError("Failed to save pinned image", ex);
-                    MessageBox.Show(this, $"保存贴图失败：{ex.Message}", "Flick", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
-            }
-        };
+        menu.Items.Add(copy);
+        menu.Items.Add(save);
+        menu.Items.Add(reset);
+        menu.Items.Add(new Separator());
         var close = new MenuItem { Header = "关闭" };
         close.Click += (_, _) => Close();
         menu.Items.Add(opacity);
         menu.Items.Add(outline);
         menu.Items.Add(through);
-        menu.Items.Add(save);
         menu.Items.Add(new Separator());
         menu.Items.Add(close);
         return menu;
@@ -513,23 +509,98 @@ internal sealed class PinWindow : Window
         }
     }
 
+    private void OnPinKeyDown(object sender, KeyEventArgs e)
+    {
+        if (_clickThrough || _closing || Keyboard.Modifiers != ModifierKeys.Control
+            || e.Key is not (Key.C or Key.S or Key.D0 or Key.NumPad0))
+            return;
+        e.Handled = true;
+        if (e.IsRepeat)
+            return;
+        if (e.Key == Key.C)
+            CopyImage();
+        else if (e.Key == Key.S)
+            _ = SaveImageAsync();
+        else
+            ZoomTo(1);
+    }
+
+    private void CopyImage()
+    {
+        try
+        {
+            BitmapUtilities.CopyToClipboard(_original);
+            HintToastWindow.Show("已复制原尺寸贴图");
+        }
+        catch (Exception ex)
+        {
+            SimpleLogger.LogError("Pinned image copy failed", ex);
+            MessageBox.Show(this, "复制失败，可按 Ctrl+S 保存贴图。", "Flick", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private async Task SaveImageAsync()
+    {
+        if (_saving)
+            return;
+        _saving = true;
+        try
+        {
+            var store = _settings ?? new JsonSettingsStore();
+            if (ScreenshotFile.PickPath(this, store, "贴图") is { } path)
+            {
+                var warning = await ScreenshotFile.SavePngAndRememberDirectoryAsync(_original, path, store, "贴图");
+                HintToastWindow.Show(warning ?? "贴图已保存");
+            }
+        }
+        catch (Exception ex)
+        {
+            SimpleLogger.LogError("Failed to save pinned image", ex);
+            if (!_closing)
+                MessageBox.Show(this, $"保存贴图失败：{ex.Message}", "Flick", MessageBoxButton.OK, MessageBoxImage.Error);
+            else
+                HintToastWindow.Show("贴图保存失败");
+        }
+        finally
+        {
+            _saving = false;
+        }
+    }
+
     private void OnMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        var minZoom = Math.Clamp(MinimumZoomedLongSide / (double)Math.Max(_sourceBounds.Width, _sourceBounds.Height), 0.2, 1.0);
+        ZoomTo(Math.Clamp(_zoom * Math.Pow(1.1, e.Delta / (double)Mouse.MouseWheelDeltaForOneLine), minZoom, 5.0));
+        e.Handled = true;
+    }
+
+    internal static int ZoomOrigin(int origin, int length, int newLength, int cursor) =>
+        length <= 0 || cursor < origin || cursor >= origin + length
+            ? origin
+            : cursor - (int)Math.Round((cursor - origin) * (double)newLength / length);
+
+    private void ZoomTo(double zoom)
     {
         var handle = new WindowInteropHelper(this).Handle;
         if (handle == 0 || !NativeMethods.GetWindowRect(handle, out var rect))
-        {
             return;
+        var x = rect.Left + _insetX;
+        var y = rect.Top + _insetY;
+        if (NativeMethods.TryGetPhysicalCursorPosition(out var point))
+        {
+            x = ZoomOrigin(x, rect.Right - rect.Left - 2 * _insetX,
+                Math.Max(1, (int)Math.Round(_sourceBounds.Width * zoom)), point.X);
+            y = ZoomOrigin(y, rect.Bottom - rect.Top - 2 * _insetY,
+                Math.Max(1, (int)Math.Round(_sourceBounds.Height * zoom)), point.Y);
         }
-        var minZoom = Math.Clamp(MinimumZoomedLongSide / (double)Math.Max(_sourceBounds.Width, _sourceBounds.Height), 0.2, 1.0);
-        _zoom = Math.Clamp(_zoom * Math.Pow(1.1, e.Delta / (double)Mouse.MouseWheelDeltaForOneLine), minZoom, 5.0);
-        SetZoomedBounds(handle, rect.Left + _insetX, rect.Top + _insetY, NativeMethods.GetDpiForWindow(handle));
+        _zoom = zoom;
+        SetZoomedBounds(handle, x, y, NativeMethods.GetDpiForWindow(handle));
         _zoomText.Text = $"{_zoom * 100:0}%";
         var fade = new DoubleAnimationUsingKeyFrames { FillBehavior = FillBehavior.Stop };
         fade.KeyFrames.Add(new DiscreteDoubleKeyFrame(1, TimeSpan.Zero));
         fade.KeyFrames.Add(new LinearDoubleKeyFrame(1, TimeSpan.FromMilliseconds(570)));
         fade.KeyFrames.Add(new LinearDoubleKeyFrame(0, TimeSpan.FromMilliseconds(750)));
         _zoomBadge.BeginAnimation(UIElement.OpacityProperty, fade);
-        e.Handled = true;
     }
 
     private static T? FindAncestor<T>(DependencyObject? source) where T : DependencyObject

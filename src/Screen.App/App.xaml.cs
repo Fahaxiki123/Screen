@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Windows;
 using Forms = System.Windows.Forms;
 
@@ -6,7 +7,9 @@ namespace Screen.App;
 public partial class App : Application
 {
     private AppHost? _host;
-    private SingleInstanceCoordinator? _singleInstance;
+    internal SingleInstanceCoordinator PrimaryInstance { get; init; } = null!;
+    internal Task<StartupSettings> InitialSettings { get; init; } = null!;
+    internal long Started { get; init; }
     private EventWaitHandle? _readyEvent;
     private readonly HashSet<string> _shownErrors = new();
     private DateTime _lastErrorTime = DateTime.MinValue;
@@ -16,12 +19,6 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
-        if (AssemblyPreloadWorker.TryRunFromArgs(e.Args))
-        {
-            Environment.Exit(0);
-            return;
-        }
-
         base.OnStartup(e);
         SimpleLogger.LogInfo(
             $"Screen started (version: {typeof(App).Assembly.GetName().Version}, " +
@@ -38,26 +35,16 @@ public partial class App : Application
 
         try
         {
-            _singleInstance = new SingleInstanceCoordinator();
-            if (!_singleInstance.TryBecomePrimary())
-            {
-                var isWindowsStartup = e.Args.Any(argument =>
-                    string.Equals(argument, "--startup", StringComparison.OrdinalIgnoreCase));
-                SingleInstanceCoordinator.NotifyPrimary(requestCapture: !isWindowsStartup);
-                Shutdown();
-                return;
-            }
-
             Forms.Application.SetUnhandledExceptionMode(Forms.UnhandledExceptionMode.CatchException, threadScope: true);
             Forms.Application.ThreadException += OnTrayThreadException;
-            _host = new AppHost();
+            _host = new AppHost(InitialSettings.GetAwaiter().GetResult());
             _host.Start();
             Host = _host;
-            _singleInstance.StartListening(() => Dispatcher.BeginInvoke(_host.RequestCapture));
+            PrimaryInstance.StartListening(() => Dispatcher.BeginInvoke(_host.RequestCapture));
             // The updater must distinguish a ready tray app from a startup error dialog.
             _readyEvent = new EventWaitHandle(true, EventResetMode.ManualReset,
                 $@"Local\Screen.NativeScreenshot.Ready.{Environment.ProcessId}");
-            SimpleLogger.LogInfo("Screen ready");
+            SimpleLogger.LogInfo($"Screen ready in {Stopwatch.GetElapsedTime(Started).TotalMilliseconds:F1} ms");
         }
         catch (Exception exception)
         {
@@ -111,14 +98,7 @@ public partial class App : Application
         }
         finally
         {
-            try
-            {
-                _singleInstance?.Dispose();
-            }
-            finally
-            {
-                base.OnExit(e);
-            }
+            base.OnExit(e);
         }
     }
 }

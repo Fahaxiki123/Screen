@@ -19,10 +19,13 @@ internal sealed class SettingsViewModel : INotifyPropertyChanged, IDisposable
     private readonly Func<bool, bool>? _setHotKeyPriority;
     private readonly DispatcherTimer _saveTimer;
     private readonly AppSettings _settings;
+    private RecordingProfile _savedRecording;
+    private bool _appliedStartup;
     private readonly Dictionary<string, (string Secret, string? EndpointScope)> _pendingCredentials = new();
     private readonly HashSet<string> _editedApiKeys = new();
 
     private bool _dirty;
+    private bool _targetLanguageEdited;
     private bool _disposed;
 
     private string _tencentSecretId;
@@ -38,6 +41,8 @@ internal sealed class SettingsViewModel : INotifyPropertyChanged, IDisposable
         _setStartupEnabled = setStartupEnabled;
         _setHotKeyPriority = setHotKeyPriority;
         _settings = store.Load();
+        _savedRecording = _settings.Recording;
+        _appliedStartup = _settings.StartWithWindows;
 
         var savedCredentials = TranslationCredentialStore.ReadSaved(_settings.Translation, credentials);
         _tencentSecretId = credentials.ReadSecret(OcrProfile.TencentSecretIdCredentialName) ?? string.Empty;
@@ -164,6 +169,34 @@ internal sealed class SettingsViewModel : INotifyPropertyChanged, IDisposable
             _settings.RecordHotKey = value;
             OnPropertyChanged();
             QueueSave();
+        }
+    }
+
+    // Shortcuts can open a capture overlay while the settings dialog stays open.
+    public void RefreshCapturePreferences()
+    {
+        try
+        {
+            var saved = _store.Load();
+            if (!_targetLanguageEdited)
+                SyncTargetLanguage(saved.Translation.TargetLanguage);
+            var latest = saved.Recording;
+            var edited = RecordingPanelSettings.MergeChanges(latest, _savedRecording, _settings.Recording);
+            _savedRecording = latest;
+            if (edited == _settings.Recording)
+                return;
+
+            _settings.Recording = edited;
+            OnPropertyChanged(nameof(RecordingFrameRateIndex));
+            OnPropertyChanged(nameof(RecordingQualityIndex));
+            OnPropertyChanged(nameof(RecordingShowCursor));
+            OnPropertyChanged(nameof(RecordingClickEffects));
+            OnPropertyChanged(nameof(RecordingSystemAudio));
+            OnPropertyChanged(nameof(RecordingMicrophone));
+        }
+        catch (Exception exception)
+        {
+            SetStatus($"截图偏好读取失败：{exception.Message}", isError: true);
         }
     }
 
@@ -485,10 +518,18 @@ internal sealed class SettingsViewModel : INotifyPropertyChanged, IDisposable
             {
                 return;
             }
-            _settings.Translation = _settings.Translation with { TargetLanguage = language };
-            OnPropertyChanged();
+            _targetLanguageEdited = true;
+            SyncTargetLanguage(language);
             QueueSave();
         }
+    }
+
+    private void SyncTargetLanguage(string language)
+    {
+        if (language == _settings.Translation.TargetLanguage)
+            return;
+        _settings.Translation = _settings.Translation with { TargetLanguage = language };
+        OnPropertyChanged(nameof(TargetLanguageIndex));
     }
 
     // ---------- Credentials (stored in Windows Credential Manager) ----------
@@ -618,11 +659,22 @@ internal sealed class SettingsViewModel : INotifyPropertyChanged, IDisposable
                 latest.ClickThroughRecoveryHotKey = _settings.ClickThroughRecoveryHotKey;
                 latest.RecordHotKey = _settings.RecordHotKey;
                 latest.Ocr = _settings.Ocr;
+                if (!_targetLanguageEdited)
+                    translation = translation with { TargetLanguage = latest.Translation.TargetLanguage };
                 latest.Translation = translation;
                 latest.TranslationDisplayMode = _settings.TranslationDisplayMode;
-                latest.Recording = _settings.Recording;
+                latest.Recording = RecordingPanelSettings.MergeChanges(latest.Recording, _savedRecording, _settings.Recording);
             });
-            _setStartupEnabled(_settings.StartWithWindows);
+            _targetLanguageEdited = false;
+            SyncTargetLanguage(translation.TargetLanguage);
+            _savedRecording = _settings.Recording;
+            // Unrelated edits must not recreate the task or undo an explicit
+            // Windows startup override. If registration fails, retry on save.
+            if (_appliedStartup != _settings.StartWithWindows)
+            {
+                _setStartupEnabled(_settings.StartWithWindows);
+                _appliedStartup = _settings.StartWithWindows;
+            }
 
             _dirty = false;
             return null;

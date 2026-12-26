@@ -13,7 +13,7 @@
     <Window.Resources>
         <SolidColorBrush x:Key="Settings.Brush.TextPrimary" Color="#111827" />
         <SolidColorBrush x:Key="Settings.Brush.TextSecondary" Color="#6B7280" />
-        <SolidColorBrush x:Key="Settings.Brush.TextTertiary" Color="#8A94A6" />
+        <SolidColorBrush x:Key="Settings.Brush.TextTertiary" Color="#606D82" />
         <SolidColorBrush x:Key="Settings.Brush.Accent" Color="#007AFF" />
         <SolidColorBrush x:Key="Settings.Brush.AccentText" Color="#007AFF" />
         <SolidColorBrush x:Key="Settings.Brush.NavText" Color="#4B5563" />

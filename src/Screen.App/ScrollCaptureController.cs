@@ -19,10 +19,14 @@ internal enum ScrollCaptureFinishAction
 
 internal sealed class ScrollCaptureController : IDisposable
 {
+    private const string ManualHint = "向下滚动 · Enter 复制 · Esc 取消";
+    private const string AutomaticHint = "自动滚动中 · 再点暂停 · 到底自动复制";
     private readonly SelectionRegion _selection;
     private readonly JsonSettingsStore _settings;
-    private readonly Func<ScrollCaptureFinishAction, PixelBuffer, (ScrollCaptureFinishAction Action, string? Warning)> _writeOutput;
+    private readonly Func<ScrollCaptureFinishAction, PixelBuffer, Task<(ScrollCaptureFinishAction Action, string? Warning)?>> _writeOutput;
     private readonly ScrollCaptureBottomDetector _bottomDetector = new();
+    private readonly ScrollCaptureSampler? _sampler;
+    private readonly ScrollCapturePacing _pacing = new();
     private ScrollCaptureSequence? _sequence;
     private (ScrollFrameCapture Tail, StitchResult Result, ScrollCaptureFinishAction Action)? _pendingOutput;
     private ScrollCaptureControlWindow? _control;
@@ -37,34 +41,32 @@ internal sealed class ScrollCaptureController : IDisposable
     private Task? _captureOperation;
     private Task? _previewOperation;
     private int _previewFrameCount;
+    private int? _scrollCenterX;
     private string? _captureStatus;
 
     public ScrollCaptureController(
         IScreenCaptureService capture,
         SelectionRegion selection,
         JsonSettingsStore settings)
-        : this(selection, settings, new ScrollCaptureSequence(async token =>
-        {
-            var center = new PixelPoint(
-                selection.Bounds.X + selection.Bounds.Width / 2.0,
-                selection.Bounds.Y + selection.Bounds.Height / 2.0);
-            // Crop on the capture continuation's pool thread, not the UI thread.
-            var frame = await capture.CaptureAtAsync(center, token).ConfigureAwait(false);
-            return frame.Crop(selection.Bounds);
-        }))
+        : this(selection, settings, ScrollCaptureSampler.ForDesktop(selection.Bounds, capture))
     {
     }
+
+    private ScrollCaptureController(SelectionRegion selection, JsonSettingsStore settings, ScrollCaptureSampler sampler)
+        : this(selection, settings, new ScrollCaptureSequence(sampler.NextAsync)) => _sampler = sampler;
 
     internal ScrollCaptureController(
         SelectionRegion selection,
         JsonSettingsStore settings,
         ScrollCaptureSequence sequence,
-        Func<ScrollCaptureFinishAction, PixelBuffer, (ScrollCaptureFinishAction Action, string? Warning)>? writeOutput = null)
+        Func<ScrollCaptureFinishAction, PixelBuffer, (ScrollCaptureFinishAction Action, string? Warning)?>? writeOutput = null)
     {
         _selection = selection;
         _settings = settings;
         _sequence = sequence;
-        _writeOutput = writeOutput ?? WriteOutput;
+        _writeOutput = writeOutput is null
+            ? WriteOutputAsync
+            : (action, image) => Task.FromResult(writeOutput(action, image));
     }
 
     public event EventHandler? Completed;
@@ -118,16 +120,16 @@ internal sealed class ScrollCaptureController : IDisposable
 
             WindowActivation.Activate(keyboardTarget);
 
-            _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
+            _timer = new DispatcherTimer { Interval = _pacing.Interval(_mode) };
             _timer.Tick += OnTimerTick;
-            _captureOperation = CaptureChangedFrameAsync(sequence);
+            _captureOperation = CaptureTickAsync(sequence, automatic: false);
             await _captureOperation;
             if (_ended || _finishing || _sequence is null)
             {
                 return;
             }
             _timer.Start();
-            _preview?.SetStatus("手动滚动选区 · Enter 完成 · Esc 取消");
+            _preview?.SetStatus(_mode == ScrollCaptureMode.Automatic ? AutomaticHint : ManualHint);
         }
         catch (OperationCanceledException) when (_ended)
         {
@@ -149,24 +151,33 @@ internal sealed class ScrollCaptureController : IDisposable
         }
         _mode = enabled ? ScrollCaptureMode.Automatic : ScrollCaptureMode.Manual;
         _bottomDetector.Reset();
+        _pacing.Reset();
         if (_timer is not null)
         {
-            _timer.Interval = TimeSpan.FromMilliseconds(enabled ? 420 : 80);
+            _timer.Interval = _pacing.Interval(_mode);
         }
         _control?.SetAutomatic(enabled);
         if (enabled && _selection.TargetWindow is { Handle: not 0 } target)
         {
             WindowActivation.Activate(target.Handle);
         }
-        _preview?.SetStatus(enabled
-            ? "自动滚动中 · 再点一次停止 · Enter 完成"
-            : "手动滚动选区 · Enter 完成 · Esc 取消");
+        _captureStatus = null;
+        _preview?.ShowReference(false);
+        _preview?.SetStatus(enabled ? AutomaticHint : ManualHint);
     }
 
     private async void OnTimerTick(object? sender, EventArgs e)
     {
-        if (_busy || _ended || _finishing || _sequence is not { } sequence)
+        if (_ended || _finishing || _sequence is not { } sequence)
         {
+            return;
+        }
+        if (_busy)
+        {
+            // Keep the next viewport while the previous one is being matched.
+            // A full queue exerts backpressure rather than dropping a middle frame.
+            if (_mode == ScrollCaptureMode.Manual)
+                _sampler?.TryPrefetch(sequence.CancellationToken);
             return;
         }
         _busy = true;
@@ -174,13 +185,22 @@ internal sealed class ScrollCaptureController : IDisposable
         {
             // Cover the automatic wheel delay as well as capture with one
             // operation, so completion can drain it before sampling the tail.
-            var operation = CaptureTickAsync(sequence);
+            var automatic = _mode == ScrollCaptureMode.Automatic;
+            var operation = CaptureTickAsync(sequence, automatic);
             _captureOperation = operation;
             var outcome = await operation;
-            if (!_ended && !_finishing && _sequence is not null && _mode == ScrollCaptureMode.Automatic
+            if (automatic && !_ended && !_finishing && _sequence is not null && _mode == ScrollCaptureMode.Automatic
                 && _bottomDetector.Observe(outcome.Outcome))
             {
-                await FinishAsync(ScrollCaptureFinishAction.Copy);
+                if (sequence.FrameCount > 1)
+                {
+                    await FinishAsync(ScrollCaptureFinishAction.Copy);
+                }
+                else
+                {
+                    SetAutomatic(false);
+                    ShowCaptureStatus("未检测到滚动 · 请在正文内手动向下滚动");
+                }
             }
         }
         catch (OperationCanceledException) when (_ended)
@@ -188,10 +208,8 @@ internal sealed class ScrollCaptureController : IDisposable
         }
         catch (Exception exception)
         {
-            _mode = ScrollCaptureMode.Manual;
-            _bottomDetector.Reset();
-            _control?.SetAutomatic(false);
-            _preview?.SetStatus($"本次捕获失败，已切回手动模式：{exception.Message}");
+            SetAutomatic(false);
+            ShowCaptureStatus($"本次捕获失败，已切回手动模式：{exception.Message}");
         }
         finally
         {
@@ -199,67 +217,97 @@ internal sealed class ScrollCaptureController : IDisposable
         }
     }
 
-    private async Task<ScrollFrameCapture> CaptureTickAsync(ScrollCaptureSequence sequence)
+    private async Task<ScrollFrameCapture> CaptureTickAsync(ScrollCaptureSequence sequence, bool automatic)
     {
-        if (_mode == ScrollCaptureMode.Automatic)
+        ScrollFrameCapture outcome;
+        if (automatic)
         {
-            SendScroll();
-            await Task.Delay(180, sequence.CancellationToken);
-        }
-        return await CaptureChangedFrameAsync(sequence);
-    }
-
-    private void SendScroll()
-    {
-        var x = _selection.Bounds.X + _selection.Bounds.Width / 2;
-        var y = _selection.Bounds.Y + _selection.Bounds.Height / 2;
-        var lParam = (nint)(((y & 0xFFFF) << 16) | (x & 0xFFFF));
-        var wheelDelta = unchecked((ushort)(short)-120);
-        var wParam = (nuint)((uint)wheelDelta << 16);
-        if (_selection.TargetWindow is { Handle: not 0 } target)
-        {
-            NativeMethods.PostMessageW(target.Handle, NativeMethods.WmMouseWheel, wParam, lParam);
+            if (!SendScroll())
+            {
+                SetAutomatic(false);
+                ShowCaptureStatus("无法自动滚动 · 请在正文内手动向下滚动");
+                return new ScrollFrameCapture(ScrollFrameOutcome.Unchanged);
+            }
+            outcome = await ScrollCapturePacing.SampleWheelAsync(
+                sequence.CaptureAsync,
+                () => !_finishing && _mode == ScrollCaptureMode.Automatic,
+                sequence.CancellationToken);
         }
         else
         {
-            var handle = NativeMethods.WindowFromPoint(new NativeMethods.NativePoint(x, y));
-            if (handle != 0)
-            {
-                NativeMethods.PostMessageW(handle, NativeMethods.WmMouseWheel, wParam, lParam);
-            }
+            outcome = await sequence.CaptureAsync();
         }
-    }
-
-    private async Task<ScrollFrameCapture> CaptureChangedFrameAsync(ScrollCaptureSequence sequence)
-    {
-        var outcome = await sequence.CaptureAsync();
-        if (_ended)
+        ObserveCapture(sequence, outcome);
+        // Finish stops the timer and awaits this whole drain before sampling the tail.
+        while (!_ended && _sampler?.HasWaitingFrames == true)
         {
-            return outcome;
-        }
-        if (outcome.Outcome == ScrollFrameOutcome.Added)
-        {
-            _captureStatus = null;
-            RequestPreviewUpdate(sequence);
-        }
-        else if (outcome.Outcome == ScrollFrameOutcome.Rejected)
-        {
-            if (_mode == ScrollCaptureMode.Automatic)
-            {
-                SetAutomatic(false);
-            }
-            _captureStatus = CaptureFailureMessage(outcome);
-            _preview?.SetStatus(_captureStatus);
+            outcome = await sequence.CaptureAsync();
+            ObserveCapture(sequence, outcome);
         }
         return outcome;
     }
 
+    private bool SendScroll()
+    {
+        // Once manual movement has identified a pane, aim at its interior.
+        var x = _selection.Bounds.X + (_scrollCenterX ?? _selection.Bounds.Width / 2);
+        var y = _selection.Bounds.Y + _selection.Bounds.Height / 2;
+        var lParam = (nint)(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+        var wheelDelta = unchecked((ushort)(short)-120);
+        var wParam = (nuint)((uint)wheelDelta << 16);
+        var handle = _selection.TargetWindow is { Handle: not 0 } target
+            ? target.Handle
+            : NativeMethods.WindowFromPoint(new NativeMethods.NativePoint(x, y));
+        return handle != 0 && NativeMethods.PostMessageW(handle, NativeMethods.WmMouseWheel, wParam, lParam);
+    }
+
+    private void ObserveCapture(ScrollCaptureSequence sequence, ScrollFrameCapture outcome)
+    {
+        if (_ended || _finishing)
+        {
+            return;
+        }
+        var pause = outcome.Outcome == ScrollFrameOutcome.Rejected && _mode == ScrollCaptureMode.Automatic;
+        if (pause)
+            SetAutomatic(false);
+        _pacing.Observe(outcome.Outcome);
+        if (_timer is not null && _timer.Interval != _pacing.Interval(_mode))
+            _timer.Interval = _pacing.Interval(_mode);
+        if (outcome.Outcome == ScrollFrameOutcome.Rejected)
+        {
+            // A one-frame repaint while scrolling should not flash a warning.
+            if (pause || _pacing.PersistentMismatch || ScrollCapturePacing.ReachedLimit(outcome))
+            {
+                _preview?.ShowReference(!ScrollCapturePacing.ReachedLimit(outcome));
+                ShowCaptureStatus(CaptureFailureMessage(outcome));
+            }
+        }
+        else if (_captureStatus is not null && (outcome.Outcome == ScrollFrameOutcome.Added || _pacing.Realigned))
+        {
+            _captureStatus = null;
+            _preview?.ShowReference(false);
+            _preview?.SetStatus(_mode == ScrollCaptureMode.Automatic ? AutomaticHint
+                : _pacing.Realigned ? "已重新对齐 · 可继续向下滚动" : ManualHint);
+        }
+        // A wheel may have added an intermediate frame before its last sample failed.
+        if (_previewFrameCount != sequence.FrameCount)
+            RequestPreviewUpdate(sequence);
+    }
+
+    private void ShowCaptureStatus(string text)
+    {
+        if (_captureStatus == text || _ended || _finishing)
+            return;
+        _captureStatus = text;
+        _preview?.SetStatus(text);
+    }
+
     private static string CaptureFailureMessage(ScrollFrameCapture outcome) =>
-        outcome.FailureReason?.Contains("memory limit", StringComparison.OrdinalIgnoreCase) == true
-            ? "长截图已达到大小上限 · 请回到上一位置完成截图"
+        ScrollCapturePacing.ReachedLimit(outcome)
+            ? "已达到大小上限 · 按 Enter 复制已拼接部分"
             : outcome.FailureReason?.Contains("moved upward", StringComparison.OrdinalIgnoreCase) == true
-                ? "向上滚动的画面已忽略 · 请回到上次位置后继续向下"
-                : "本屏未能可靠对齐 · 请稍向上回到上次位置，再继续向下";
+                ? "已保留长图 · 向下滚回图中位置即可继续"
+                : "暂未对齐 · 向上滚到图中内容重新出现，再继续向下";
 
     private void RequestPreviewUpdate(ScrollCaptureSequence sequence)
     {
@@ -285,11 +333,8 @@ internal sealed class ScrollCaptureController : IDisposable
                     return;
                 }
                 _previewFrameCount = preview.FrameCount;
-                _preview?.Update(preview.Image, preview.Width, preview.Height, preview.FrameCount);
-                if (_captureStatus is not null)
-                {
-                    _preview?.SetStatus(_captureStatus);
-                }
+                _scrollCenterX = preview.ScrollCenterX;
+                _preview?.Update(preview);
                 _control?.BringToFrontNoActivate();
                 await Task.Delay(120, sequence.CancellationToken);
             }
@@ -320,11 +365,15 @@ internal sealed class ScrollCaptureController : IDisposable
             if (_sequence is { } sequence)
             {
                 _timer?.Stop();
+                _preview?.ShowReference(false);
                 _preview?.SetStatus("正在采集最后一屏…");
-                if (_captureOperation is not null)
+                if (_captureOperation is { IsCompleted: false })
                 {
                     await _captureOperation;
                 }
+                // A previous read exception may have interrupted the regular drain.
+                while (!_ended && _sampler?.HasWaitingFrames == true)
+                    await sequence.CaptureAsync();
                 var tail = await sequence.FlushAsync();
                 if (_ended)
                 {
@@ -348,11 +397,20 @@ internal sealed class ScrollCaptureController : IDisposable
                 return;
             }
             _pendingOutput = (output.Tail, output.Result, action);
-            var (deliveredAction, outputWarning) = _writeOutput(action, output.Result.Image);
+            var delivery = await _writeOutput(action, output.Result.Image);
             if (_ended)
             {
                 return;
             }
+            if (delivery is not { } delivered)
+            {
+                // Cancelling Save As leaves the stitched image ready for another action.
+                // Do not capture the dialog, dismiss the session or touch the clipboard.
+                _preview?.SetStatus("已取消保存 · 可继续保存、复制或编辑");
+                _control?.FocusOutputAction(action);
+                return;
+            }
+            var (deliveredAction, outputWarning) = delivered;
             warning = CompletionWarning(output.Tail, output.Result, deliveredAction);
             if (outputWarning is not null)
             {
@@ -395,10 +453,11 @@ internal sealed class ScrollCaptureController : IDisposable
             {
                 _mode = ScrollCaptureMode.Manual;
                 _bottomDetector.Reset();
+                _pacing.Reset();
                 _control?.SetAutomatic(false);
                 if (_timer is not null)
                 {
-                    _timer.Interval = TimeSpan.FromMilliseconds(80);
+                    _timer.Interval = _pacing.Interval(_mode);
                 }
                 _timer?.Start();
             }
@@ -425,68 +484,42 @@ internal sealed class ScrollCaptureController : IDisposable
         return action == ScrollCaptureFinishAction.Copy ? $"已复制 · {detail}" : detail;
     }
 
-    private (ScrollCaptureFinishAction Action, string? Warning) WriteOutput(ScrollCaptureFinishAction action, PixelBuffer image)
+    private async Task<(ScrollCaptureFinishAction Action, string? Warning)?> WriteOutputAsync(
+        ScrollCaptureFinishAction action, PixelBuffer image)
     {
         switch (action)
         {
             case ScrollCaptureFinishAction.Edit:
-                new LongScreenshotEditorWindow(image).Show();
+                new LongScreenshotEditorWindow(image, settings: _settings).Show();
                 return (action, null);
             case ScrollCaptureFinishAction.Save:
-                return SaveResultAs(image);
+                var path = PickSavePath(_control, _settings);
+                if (path is null || _ended)
+                    return null;
+
+                _preview?.SetStatus("正在保存长截图…");
+                if (_control is not null)
+                    _control.IsEnabled = false;
+                try
+                {
+                    return (action, await ScreenshotFile.SavePngAndRememberDirectoryAsync(image, path, _settings, "长截图"));
+                }
+                finally
+                {
+                    if (_control is not null)
+                        _control.IsEnabled = true;
+                }
             default:
                 BitmapUtilities.CopyToClipboard(image);
                 return (action, null);
         }
     }
 
-    private (ScrollCaptureFinishAction Action, string? Warning) SaveResultAs(PixelBuffer image)
-    {
-        string? saveDirectory = null;
-        try
-        {
-            saveDirectory = _settings.Load().SaveDirectory;
-        }
-        catch (Exception exception)
-        {
-            SimpleLogger.LogError("Could not read the last screenshot directory", exception);
-        }
-        var dialog = new Microsoft.Win32.SaveFileDialog
-        {
-            Title = "保存长截图",
-            Filter = "PNG 图片 (*.png)|*.png",
-            DefaultExt = ".png",
-            AddExtension = true,
-            InitialDirectory = Directory.Exists(saveDirectory)
-                ? saveDirectory
-                : Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),
-            FileName = $"Screenshot-{DateTime.Now:yyyyMMdd-HHmmss}.png"
-        };
-        var confirmed = _control is { } owner ? dialog.ShowDialog(owner) : dialog.ShowDialog();
-        if (confirmed != true)
-        {
-            // Keep the existing clipboard fallback when the user closes Save As.
-            BitmapUtilities.CopyToClipboard(image);
-            return (ScrollCaptureFinishAction.Copy, null);
-        }
-        return (ScrollCaptureFinishAction.Save, SavePngAndRememberDirectory(image, dialog.FileName));
-    }
+    internal static string? PickSavePath(Window? owner, JsonSettingsStore settings) =>
+        ScreenshotFile.PickPath(owner, settings, "长截图");
 
-    internal string? SavePngAndRememberDirectory(PixelBuffer image, string path)
-    {
-        BitmapUtilities.SavePng(image, path);
-        try
-        {
-            var directory = Path.GetDirectoryName(Path.GetFullPath(path));
-            _settings.Update(latest => latest.SaveDirectory = directory ?? latest.SaveDirectory);
-            return null;
-        }
-        catch (Exception exception)
-        {
-            SimpleLogger.LogError("Long screenshot saved but the last screenshot directory could not be updated", exception);
-            return "长截图已保存，无法记住保存目录";
-        }
-    }
+    internal string? SavePngAndRememberDirectory(PixelBuffer image, string path) =>
+        ScreenshotFile.SavePngAndRememberDirectory(image, path, _settings, "长截图");
 
     private void Cancel()
     {
@@ -532,6 +565,7 @@ internal sealed class ScrollCaptureController : IDisposable
         var sequence = _sequence;
         _sequence = null;
         sequence?.Cancel();
+        _sampler?.Dispose();
     }
 
     private static void CloseHelperWindow<T>(ref T? window) where T : Window
@@ -554,6 +588,9 @@ internal sealed class ScrollCapturePreviewWindow : Window
     private static Brush Token(string key) => (Brush)Application.Current.FindResource(key);
 
     private readonly Image _image;
+    private readonly TextBlock _dimensions;
+    private ScrollPreviewFrame? _overview;
+    private bool _showReference;
     private readonly TextBlock _status;
     private readonly PixelRect _region;
     private nint _handle;
@@ -574,19 +611,25 @@ internal sealed class ScrollCapturePreviewWindow : Window
         Background = Brushes.Transparent;
 
         var root = new DockPanel();
-        _status = new TextBlock
+        _dimensions = new TextBlock
         {
-            Text = "总览 · 1 帧",
-            MinHeight = 34,
-            MaxHeight = 72,
-            Padding = new Thickness(12, 8, 12, 2),
-            FontSize = 12,
-            TextWrapping = TextWrapping.Wrap,
+            Text = "准备长截图…",
+            Padding = new Thickness(12, 9, 12, 2),
+            FontSize = 13,
             Foreground = Token("Brush.TextPrimary"),
             FontWeight = FontWeights.SemiBold
         };
-        _status.FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI");
-        Typography.SetNumeralAlignment(_status, FontNumeralAlignment.Tabular);
+        Typography.SetNumeralAlignment(_dimensions, FontNumeralAlignment.Tabular);
+        DockPanel.SetDock(_dimensions, Dock.Top);
+        root.Children.Add(_dimensions);
+        _status = new TextBlock
+        {
+            MaxHeight = 50,
+            Padding = new Thickness(12, 1, 12, 2),
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = Token("Brush.TextSecondary")
+        };
         DockPanel.SetDock(_status, Dock.Top);
         root.Children.Add(_status);
         _image = new Image
@@ -619,12 +662,31 @@ internal sealed class ScrollCapturePreviewWindow : Window
         };
     }
 
-    public void Update(BitmapSource preview, int originalWidth, int originalHeight, int frames)
+    public void Update(ScrollPreviewFrame preview)
     {
-        _image.Source = preview;
-        _status.Text = $"总览 · {frames} 帧 · {originalWidth} × {originalHeight}";
+        _overview = preview;
+        UpdateImage();
+    }
+
+    public void ShowReference(bool show)
+    {
+        if (show == _showReference)
+            return;
+        _showReference = show;
+        UpdateImage();
+    }
+
+    private void UpdateImage()
+    {
+        if (_overview is not { } preview)
+            return;
+        var image = _showReference ? preview.ReferenceImage() : preview.Image;
+        _image.Source = image;
+        _dimensions.Text = _showReference
+            ? "对齐参考 · 已接好的末段"
+            : $"长截图 · {preview.Width} × {preview.Height}";
         var shadow = SquircleGlassBorder.FloatingShadowMargin;
-        Height = Math.Clamp(46 + CardWidth * originalHeight / Math.Max(1.0, originalWidth), 130, 512) + shadow.Top + shadow.Bottom;
+        Height = Math.Clamp(72 + CardWidth * image.PixelHeight / Math.Max(1.0, image.PixelWidth), 150, 512) + shadow.Top + shadow.Bottom;
         Reposition();
     }
 
@@ -854,23 +916,42 @@ internal sealed class ScrollCaptureControlWindow : Window
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
         base.OnPreviewKeyDown(e);
-        if (!_outputActions || e.Key is not (Key.Enter or Key.Escape))
+        if (!_outputActions || !IsEnabled)
         {
             return;
         }
 
+        if (Keyboard.Modifiers == ModifierKeys.Control && e.Key is Key.S or Key.C)
+        {
+            e.Handled = true;
+            if (!e.IsRepeat)
+            {
+                if (e.Key == Key.S)
+                    SaveRequested?.Invoke(this, EventArgs.Empty);
+                else
+                    FinishRequested?.Invoke(this, EventArgs.Empty);
+            }
+            return;
+        }
+        if (e.Key is not (Key.Enter or Key.Escape) || Keyboard.Modifiers != ModifierKeys.None)
+            return;
         e.Handled = true;
-        if (e.IsRepeat || Keyboard.Modifiers != ModifierKeys.None)
+        if (e.IsRepeat)
         {
             return;
         }
-        if (e.Key == Key.Enter)
+        if (e.Key == Key.Escape)
         {
-            RetryRequested?.Invoke(this, EventArgs.Empty);
+            CancelRequested?.Invoke(this, EventArgs.Empty);
+        }
+        else if (Keyboard.FocusedElement is Button { IsEnabled: true } focused && IsKeyboardFocusWithin)
+        {
+            // Tabbing from Save to Copy/Edit must not keep retrying the previous operation.
+            focused.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, focused));
         }
         else
         {
-            CancelRequested?.Invoke(this, EventArgs.Empty);
+            RetryRequested?.Invoke(this, EventArgs.Empty);
         }
     }
 

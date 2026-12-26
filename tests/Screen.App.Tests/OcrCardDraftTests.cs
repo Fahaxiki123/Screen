@@ -76,11 +76,12 @@ public sealed class OcrCardDraftTests
         Assert.IsFalse(cache.TryGetCardSource(false, out _));
     }
 
-    [STATestMethod]
-    public void ToolbarReopensTheEditedDraftWithoutReextractingTheImage() => WithOverlay((root, ocr, _) =>
+    [STATestMethod(UseSTASynchronizationContext = true)]
+    public Task ToolbarReopensTheEditedDraftWithoutReextractingTheImage() => WithOverlay(async (root, ocr, _) =>
     {
         var card = Children<OcrCard>(root).Single();
         ClickTool(root, "提取文字");
+        await WaitForTextOperationAsync(root);
         Click(card, "编辑");
         Children<TextBox>(card).Single().Text = "corrected via toolbar";
         Click(card, "完成编辑");
@@ -95,16 +96,110 @@ public sealed class OcrCardDraftTests
         Assert.AreEqual(1, ocr.Calls);
     });
 
-    [STATestMethod]
+    [STATestMethod(UseSTASynchronizationContext = true)]
+    [DataRow(true, "edited then closed")]
+    [DataRow(false, "edited then switched")]
+    [DataRow(false, "")]
+    public Task LeavingTranslationBeforeRetryPreservesEvenAnEmptyDraft(bool close, string draft) =>
+        WithOverlay(async (root, ocr, provider) =>
+        {
+            ClickTool(root, "按当前语种翻译");
+            await WaitForTextOperationAsync(root);
+            var card = Children<TranslationCard>(root).Single();
+            Click(card, "原文");
+            var editor = Children<TextBox>(card).Single(box => !box.IsReadOnly);
+            editor.Text = draft;
+            if (close)
+                Children<Button>(card).Single(button => Equals(button.ToolTip, "关闭翻译卡片"))
+                    .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            ClickTool(root, "提取文字");
+            Assert.AreEqual(draft, Children<OcrCard>(root).Single().CurrentText);
+            Assert.AreEqual(1, provider.Inputs.Count);
+            ClickTool(root, "按当前语种翻译");
+            await WaitForTextOperationAsync(root);
+            Assert.AreEqual(draft, card.CurrentSourceText);
+            Assert.IsTrue(card.HasSourceLoaded);
+            if (draft.Length == 0)
+            {
+                Assert.AreEqual(1, provider.Inputs.Count);
+                editor.Text = "replacement";
+                Click(card, "重译");
+                await WaitForTextOperationAsync(root);
+                Assert.AreEqual("replacement", provider.Inputs[^1]);
+            }
+            else
+            {
+                Assert.AreEqual(draft, provider.Inputs[^1]);
+            }
+            Assert.AreEqual(1, ocr.Calls);
+        });
+
+    [STATestMethod(UseSTASynchronizationContext = true)]
+    public Task TranslatingAgainFromTheToolbarUsesCurrentCardEdits() => WithOverlay(async (root, ocr, provider) =>
+    {
+        ClickTool(root, "按当前语种翻译");
+        await WaitForTextOperationAsync(root);
+        var card = Children<TranslationCard>(root).Single();
+        Click(card, "原文");
+        Children<TextBox>(card).Single(box => !box.IsReadOnly).Text = "new draft";
+        ClickTool(root, "按当前语种翻译");
+        await WaitForTextOperationAsync(root);
+        CollectionAssert.AreEqual(new[] { "raw OCR", "new draft" }, provider.Inputs);
+        Assert.AreEqual(1, ocr.Calls);
+    });
+
+    [STATestMethod(UseSTASynchronizationContext = true)]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task OcrFailureOrTimeoutAllowsRetryInTheSameCard(bool timeout)
+    {
+        EnsureResources();
+        int calls = 0;
+        int revision = 5;
+        var engine = new TestOcrEngine();
+        using var card = new OcrCard(engine, async token =>
+        {
+            // Exercise the real off-dispatcher snapshot boundary on both attempts.
+            await Task.Yield();
+            token.ThrowIfCancellationRequested();
+            if (++calls == 1)
+            {
+                if (timeout)
+                    throw new OperationCanceledException();
+                throw new InvalidOperationException("Synthetic failure");
+            }
+            return new PixelBuffer(new byte[64], 4, 4, 16);
+        }, revisionProvider: () => revision);
+        await card.RecognizeAsync();
+        var retry = Children<Button>(card).Single(button => Equals(button.Content, "重新识别"));
+        Assert.AreEqual(Visibility.Visible, retry.Visibility);
+        Assert.IsFalse(card.IsRecognizing);
+        revision++;
+        Click(card, "重新识别");
+        Assert.AreEqual(1, calls, "A stale retry must not submit a different selection.");
+        revision--;
+        Click(card, "重新识别");
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        while (card.IsRecognizing)
+            await Task.Delay(1, wait.Token);
+        Assert.AreEqual("raw OCR", card.CurrentText);
+        Assert.AreEqual(Visibility.Collapsed, retry.Visibility);
+        Assert.AreEqual(2, calls);
+        Assert.AreEqual(1, engine.Calls);
+    }
+
+    [STATestMethod(UseSTASynchronizationContext = true)]
     [DataRow(false, "revised", false)]
     [DataRow(true, "another correction", true)]
     [DataRow(false, "", false)]
     [DataRow(true, "  ", false)]
-    public void TranslationActionSavesEditedSourceBeforeValidationOrProviderFailure(
-        bool changeLanguage, string draft, bool providerFails) => WithOverlay((root, ocr, provider) =>
+    public Task TranslationActionSavesEditedSourceBeforeValidationOrProviderFailure(
+        bool changeLanguage, string draft, bool providerFails) => WithOverlay(async (root, ocr, provider) =>
     {
         ClickTool(root, "按当前语种翻译");
+        await WaitForTextOperationAsync(root);
         Assert.AreEqual("raw OCR", provider.Inputs.Single());
+        Assert.AreNotEqual(Environment.CurrentManagedThreadId, provider.RequestThread);
         var translation = Children<TranslationCard>(root).Single();
         Click(translation, "原文");
         Children<TextBox>(translation).Single(box => !box.IsReadOnly).Text = draft;
@@ -114,6 +209,7 @@ public sealed class OcrCardDraftTests
         else
             Click(translation, "重译");
 
+        await WaitForTextOperationAsync(root);
         var blank = string.IsNullOrWhiteSpace(draft);
         Assert.AreEqual(blank ? 1 : 2, provider.Inputs.Count);
         if (!blank)
@@ -123,15 +219,17 @@ public sealed class OcrCardDraftTests
         Assert.AreEqual(draft, Children<OcrCard>(root).Single().CurrentText);
         provider.Fail = false;
         ClickTool(root, "按当前语种翻译");
+        await WaitForTextOperationAsync(root);
         Assert.AreEqual(blank ? 1 : 3, provider.Inputs.Count);
         Assert.AreEqual(draft, translation.CurrentSourceText);
         Assert.AreEqual(1, ocr.Calls);
     });
 
-    [STATestMethod]
-    public void RestoringTheInitialTextAfterClearingItReplacesTheBlankDraft() => WithOverlay((root, _, provider) =>
+    [STATestMethod(UseSTASynchronizationContext = true)]
+    public Task RestoringTheInitialTextAfterClearingItReplacesTheBlankDraft() => WithOverlay(async (root, _, provider) =>
     {
         ClickTool(root, "按当前语种翻译");
+        await WaitForTextOperationAsync(root);
         var card = Children<TranslationCard>(root).Single();
         Click(card, "原文");
         var editor = Children<TextBox>(card).Single(box => !box.IsReadOnly);
@@ -140,34 +238,108 @@ public sealed class OcrCardDraftTests
         Assert.AreEqual(1, provider.Inputs.Count);
         editor.Text = "raw OCR";
         Click(card, "重译");
+        await WaitForTextOperationAsync(root);
         Assert.AreEqual("raw OCR", provider.Inputs[1]);
         ClickTool(root, "提取文字");
         Assert.AreEqual("raw OCR", Children<OcrCard>(root).Single().CurrentText);
     });
 
-    [STATestMethod]
-    public void ReadOnlyRetryAndStaleEditsLeaveTheCurrentSelectionSourceAlone() => WithOverlay((root, ocr, provider) =>
+    [STATestMethod(UseSTASynchronizationContext = true)]
+    public Task ReadOnlyRetryAndStaleEditsLeaveTheCurrentSelectionSourceAlone() => WithOverlay(async (root, ocr, provider) =>
     {
         ClickTool(root, "按当前语种翻译");
+        await WaitForTextOperationAsync(root);
         var card = Children<TranslationCard>(root).Single();
         // In-place returns its own paragraph ordering for comparison.
         card.ShowCachedTranslation(card.TargetLanguage, "en-US", "regional order", "translated", "stub",
             sourceRevision: card.SourceRevision);
         Click(card, "重译");
+        await WaitForTextOperationAsync(root);
         Assert.AreEqual("regional order", provider.Inputs[^1]);
         ClickTool(root, "提取文字");
         Assert.AreEqual("raw OCR", Children<OcrCard>(root).Single().CurrentText);
 
         ClickTool(root, "按当前语种翻译");
+        await WaitForTextOperationAsync(root);
         Click(card, "原文");
         Children<TextBox>(card).Single(box => !box.IsReadOnly).Text = "old private draft";
         Children<CaptureSurface>(root).Single().InitializeCommittedSelection(new PixelRect(3, 4, 120, 70));
         card.SelectTargetLanguage("日本語");
+        await WaitForTextOperationAsync(root);
         Assert.AreEqual("raw OCR", provider.Inputs[^1]);
         Assert.AreEqual(2, ocr.Calls);
     });
 
-    private static void WithOverlay(Action<FrameworkElement, TestOcrEngine, TestTranslationProvider> verify)
+    [STATestMethod]
+    public void RecordingPanelRemembersMicrophoneFromScreenshotWhenReopenedByRecordingShortcut()
+    {
+        EnsureResources();
+        var directory = Directory.CreateTempSubdirectory("flick-recording-panel-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "settings.json");
+            new JsonSettingsStore(path).Update(s => s.Recording = s.Recording with { RecordMicrophone = true });
+            var bounds = new PixelRect(0, 0, 640, 240);
+            var frame = new CaptureFrame(new byte[640 * 240 * 4], 640, 240, 2560, 96, 96, bounds,
+                CaptureColorSpace.Srgb, DateTimeOffset.UtcNow);
+            using var capture = new DxgiScreenCaptureService();
+            CaptureOverlayWindow NewOverlay(bool recording) => new(frame, capture, new WindowSnapService(),
+                new PinWindowManager(), new TestOcrEngine(), new TestTranslationProvider(), new EmptyCredentials(),
+                new JsonSettingsStore(path), recordingMode: recording, warmUp: true);
+            var screenshot = NewOverlay(false);
+            try
+            {
+                var root = (FrameworkElement)screenshot.Content;
+                Children<CaptureSurface>(root).Single().InitializeCommittedSelection(bounds);
+                ClickTool(root, "录制此区域");
+                ClickTool(root, "麦克风");
+                ClickTool(root, "点击波纹");
+                Click(root, "GIF");
+            }
+            finally
+            {
+                screenshot.Close(); // Cancel without ever starting a recorder.
+            }
+
+            var recording = NewOverlay(true);
+            try
+            {
+                var root = (FrameworkElement)recording.Content;
+                Children<CaptureSurface>(root).Single().InitializeCommittedSelection(bounds);
+                var microphone = Children<Button>(root).Single(b => AutomationProperties.GetName(b) == "麦克风");
+                Assert.IsFalse(microphone.IsEnabled);
+                Click(root, "MP4");
+                Assert.IsTrue(microphone.IsEnabled);
+                Assert.AreEqual("已关闭", AutomationProperties.GetItemStatus(microphone));
+                RecordingSelection? selection = null;
+                recording.RecordingRegionConfirmed += (_, value) => selection = value;
+                ClickTool(root, "开始录制");
+                Assert.IsNotNull(selection);
+                Assert.IsFalse(selection.RecordMicrophone);
+                Assert.IsTrue(selection.ShowClickEffects);
+                Assert.IsTrue(selection.RecordSystemAudio);
+                Assert.AreEqual(RecordingExportFormat.Mp4, selection.Format);
+            }
+            finally
+            {
+                recording.Close();
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private static async Task WaitForTextOperationAsync(FrameworkElement root)
+    {
+        var surface = Children<CaptureSurface>(root).Single();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (surface.IsProcessing)
+            await Task.Delay(1, timeout.Token);
+    }
+
+    private static async Task WithOverlay(Func<FrameworkElement, TestOcrEngine, TestTranslationProvider, Task> verify)
     {
         EnsureResources();
         var directory = Directory.CreateTempSubdirectory("flick-ocr-draft-");
@@ -187,7 +359,7 @@ public sealed class OcrCardDraftTests
             {
                 var root = (FrameworkElement)window.Content;
                 Children<CaptureSurface>(root).Single().InitializeCommittedSelection(bounds);
-                verify(root, ocr, provider);
+                await verify(root, ocr, provider);
             }
             finally
             {
@@ -245,10 +417,12 @@ public sealed class OcrCardDraftTests
     {
         public List<string> Inputs { get; } = [];
         public bool Fail { get; set; }
+        public int RequestThread { get; private set; }
 
         public Task<TranslationResult> TranslateAsync(string text, string sourceLanguage, TranslationProfile profile,
             TranslationCredentials credentials, IProgress<string>? streamingText = null, CancellationToken cancellationToken = default)
         {
+            RequestThread = Environment.CurrentManagedThreadId;
             Inputs.Add(text);
             return Fail ? Task.FromException<TranslationResult>(new InvalidOperationException("Synthetic translation failure."))
                 : Task.FromResult(new TranslationResult("translated", "test"));
@@ -257,7 +431,8 @@ public sealed class OcrCardDraftTests
 
     private sealed class EmptyCredentials : ICredentialStore
     {
-        public StoredCredential? ReadCredential(string targetName) => null;
+        public StoredCredential? ReadCredential(string targetName) =>
+            throw new InvalidOperationException("Local OCR and free translation should not read credentials.");
         public void Write(string targetName, string secret, string? endpointScope = null) => throw new NotSupportedException();
         public void Delete(string targetName) => throw new NotSupportedException();
     }

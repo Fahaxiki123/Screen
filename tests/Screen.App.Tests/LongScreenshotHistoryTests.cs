@@ -14,6 +14,47 @@ namespace Screen.App.Tests;
 public sealed class LongScreenshotHistoryTests
 {
     [TestMethod]
+    public void ExportKeepsOriginalDimensionsAndAnnotationsAcrossVerticalTileBoundaries() => OnSta(() =>
+    {
+        var editor = CreateEditor(33, 16001);
+        try
+        {
+            var surface = Surface(editor);
+            DrawRectangle(surface, 4, 1010, 12, 1055);
+            var result = editor.RenderExportAsync().GetAwaiter().GetResult();
+            Assert.AreEqual(33, result.Width);
+            Assert.AreEqual(16001, result.Height);
+            foreach (var y in new[] { 2046, 2047, 2048, 2049 })
+                Assert.IsTrue(result.Pixels[y * result.Stride + 8 * 4 + 2] > 160, $"Lost stroke at row {y}.");
+            Assert.IsTrue(surface.CanUndo);
+            Invoke(editor, "UndoEdit");
+            var plain = editor.RenderExportAsync().GetAwaiter().GetResult();
+            Assert.AreEqual(0, plain.Pixels[2048 * plain.Stride + 8 * 4 + 2]);
+        }
+        finally { editor.Close(); }
+    });
+
+    [TestMethod]
+    public void ExportKeepsTheCurrentCropAndHorizontalStrokeAcrossTileBoundaries() => OnSta(() =>
+    {
+        var editor = CreateEditor(2128, 80);
+        try
+        {
+            DrawRectangle(Surface(editor), 2000, 12, 2115, 56);
+            Invoke(editor, "BeginCrop");
+            Surface(editor).InitializeCommittedSelection(new PixelRect(12, 4, 2085, 64));
+            var result = editor.RenderExportAsync().GetAwaiter().GetResult();
+            Assert.AreEqual(2085, result.Width);
+            Assert.AreEqual(64, result.Height);
+            foreach (var x in new[] { 2046, 2047, 2048, 2049 })
+                Assert.IsTrue(result.Pixels[8 * result.Stride + x * 4 + 2] > 160, $"Lost stroke at column {x}.");
+            Assert.IsTrue(Field<bool>(editor, "_cropping"));
+            Assert.AreEqual(new PixelRect(0, 0, 2128, 80), Region(editor));
+        }
+        finally { editor.Close(); }
+    });
+
+    [TestMethod]
     public void OneToOneZoomUsesOriginalPixelsAfterWorkingImageDownsampling() => OnSta(() =>
     {
         const int width = 33, height = 16001;

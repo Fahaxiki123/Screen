@@ -8,6 +8,33 @@ namespace Screen.App.Tests;
 public sealed class ToolbarPlacementTests
 {
     [TestMethod]
+    public void ResultCardCanUseSpaceBelowTheToolbarWithoutObscuringText()
+    {
+        var selection = new Rect(240, 121, 590, 165);
+        var viewport = new Size(860, 568);
+        var toolbar = new Rect(240, 298, 583, 42);
+        var size = new Size(388, 207);
+        var card = new Rect(CaptureOverlayWindow.PlaceCallout(selection, toolbar, viewport, size, false), size);
+        Assert.IsFalse(card.IntersectsWith(toolbar));
+        Assert.IsFalse(card.IntersectsWith(selection));
+        Assert.IsTrue(new Rect(viewport).Contains(card));
+    }
+
+    [TestMethod]
+    [DataRow(240, 121, 590, 165)]
+    [DataRow(125, 300, 605, 260)]
+    [DataRow(15, 15, 200, 530)]
+    public void RecordingOptionsAvoidTheSelectedContentWhenThereIsRoom(int x, int y, int width, int height)
+    {
+        var selection = new Rect(x, y, width, height);
+        var viewport = new Size(860, 568);
+        var size = new Size(460, 42);
+        var panel = new Rect(CaptureOverlayWindow.PlaceRecordingPanel(selection, viewport, size), size);
+        Assert.IsTrue(new Rect(viewport).Contains(panel));
+        Assert.IsFalse(panel.IntersectsWith(selection));
+    }
+
+    [TestMethod]
     [DataRow(110, 150, 250, 140, true)]
     [DataRow(20, 8, 200, 675, false)] // The main toolbar is on the right of the tall selection.
     public void InPlaceStatusKeepsTheTranslationAndToolbarVisible(int x, int y, int width, int height, bool fitsAbove)

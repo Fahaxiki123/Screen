@@ -21,6 +21,180 @@ public sealed class SettingsPersistenceTests
     [TestCleanup]
     public void Cleanup() => _directory.Delete(recursive: true);
 
+    [TestMethod]
+    public async Task ScreenshotFileNamesAvoidCollisionsAndSavingOnlyChangesTheDirectory()
+    {
+        var timestamp = new DateTime(2026, 12, 27, 8, 9, 10);
+        var directory = _directory.FullName;
+        var first = ScreenshotFile.SuggestedName(directory, timestamp);
+        File.WriteAllText(Path.Combine(directory, first), "keep");
+        var second = ScreenshotFile.SuggestedName(directory, timestamp);
+        Assert.AreNotEqual(first, second);
+        _store.Update(latest => latest.HotKey = "F4");
+        var warning = await ScreenshotFile.SavePngAndRememberDirectoryAsync(
+            new PixelBuffer([0, 0, 255, 255], 1, 1, 4), Path.Combine(directory, second), _store);
+        Assert.IsNull(warning);
+        Assert.AreEqual("keep", File.ReadAllText(Path.Combine(directory, first)));
+        Assert.IsTrue(File.Exists(Path.Combine(directory, second)));
+        Assert.AreEqual(directory, ScreenshotFile.InitialDirectory(_store));
+        Assert.AreEqual("F4", _store.Load().HotKey);
+    }
+
+    [TestMethod]
+    public void StartupUsesMigratedSnapshotWithoutLosingShortcutsOrRecordingOptions()
+    {
+        File.WriteAllText(_store.Path, """
+            {"SchemaVersion":2,"HotKey":"F4","PreferScreenHotKeys":true,
+             "Recording":{"RecordMicrophone":false,"FrameRate":60},"Translation":{"Provider":2}}
+            """);
+        var startup = StartupSettings.Read(_store);
+        Assert.IsFalse(startup.LoadFailed);
+        Assert.AreSame(_store, startup.Store);
+        Assert.AreEqual("F4", startup.Settings.HotKey);
+        Assert.IsTrue(startup.Settings.PreferScreenHotKeys);
+        Assert.AreEqual(60, startup.Settings.Recording.FrameRate);
+        Assert.IsFalse(startup.Settings.Recording.RecordMicrophone);
+        Assert.AreEqual(TranslationProviderKind.Edge, startup.Settings.Translation.Provider);
+        Assert.IsFalse(_store.TryMigrateLegacyDefaultProvider());
+    }
+
+    [TestMethod]
+    public void StartupDoesNotOverwriteSettingsDuringAnExclusiveFileLock()
+    {
+        _store.Update(settings => settings.HotKey = "F4");
+        using (var file = File.Open(_store.Path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var startup = StartupSettings.Read(_store);
+            Assert.IsTrue(startup.LoadFailed);
+        }
+        Assert.AreEqual("F4", _store.Load().HotKey);
+    }
+
+    [TestMethod]
+    public void RecordingChoicesSurviveCancellationAndReopeningAnOlderProfile()
+    {
+        File.WriteAllText(_store.Path, """
+            {"Recording":{"RecordMicrophone":true,"ShowCursor":false,"FrameRate":60,"Quality":2}}
+            """);
+        var panel = new RecordingPanelSettings(_store);
+        Assert.AreEqual(RecordingExportFormat.Mp4, panel.Choices.Format);
+        panel.Change(panel.Choices with { RecordMicrophone = false });
+        Assert.IsFalse(_store.Load().Recording.RecordMicrophone);
+        panel.Change(panel.Choices with { RecordSystemAudio = false });
+        panel.Change(panel.Choices with { ShowClickEffects = true });
+
+        // No confirmation, recording or normal shutdown is needed to save.
+        var reopened = new RecordingPanelSettings(new JsonSettingsStore(_store.Path));
+        var selection = reopened.CreateSelection(new PixelRect(10, 20, 600, 400));
+        Assert.IsFalse(selection.RecordMicrophone);
+        Assert.IsFalse(selection.RecordSystemAudio);
+        Assert.IsTrue(selection.ShowClickEffects);
+        Assert.IsFalse(selection.ShowCursor);
+        Assert.AreEqual(60, reopened.Choices.FrameRate);
+        Assert.AreEqual(RecordingQuality.High, reopened.Choices.Quality);
+    }
+
+    [TestMethod]
+    public void RecordingGifRemembersFormatWithoutMutingFutureMp4Sessions()
+    {
+        var panel = new RecordingPanelSettings(_store);
+        panel.Change(panel.Choices with { RecordMicrophone = true });
+        panel.Change(panel.Choices with { Format = RecordingExportFormat.Gif });
+
+        var reopened = new RecordingPanelSettings(new JsonSettingsStore(_store.Path));
+        var gif = reopened.CreateSelection(new PixelRect(0, 0, 600, 400));
+        Assert.AreEqual(RecordingExportFormat.Gif, gif.Format);
+        Assert.IsFalse(gif.RecordMicrophone);
+        Assert.IsFalse(gif.RecordSystemAudio);
+        reopened.Change(reopened.Choices with { Format = RecordingExportFormat.Mp4 });
+        var mp4 = reopened.CreateSelection(gif.Region);
+        Assert.IsTrue(mp4.RecordMicrophone);
+        Assert.IsTrue(mp4.RecordSystemAudio);
+        Assert.AreEqual(RecordingExportFormat.Mp4, _store.Load().Recording.Format);
+    }
+
+    [STATestMethod]
+    public void RecordingPanelAndOpenSettingsDialogPreserveEachOthersEdits()
+    {
+        _store.Update(latest => latest.Recording = latest.Recording with { RecordMicrophone = true });
+        using var settings = new SettingsViewModel(_store, new FakeCredentialStore(), _ => { });
+        var panel = new RecordingPanelSettings(_store);
+        settings.RecordingFrameRateIndex = 2;
+        settings.RecordingShowCursor = false;
+        panel.Change(panel.Choices with { RecordMicrophone = false });
+        settings.SaveNow();
+        Assert.IsFalse(_store.Load().Recording.RecordMicrophone);
+
+        panel.Change(panel.Choices with { Format = RecordingExportFormat.Gif, ShowClickEffects = true });
+        settings.RecordingQualityIndex = 2;
+        settings.RefreshCapturePreferences();
+        Assert.IsFalse(settings.RecordingMicrophone);
+        Assert.IsTrue(settings.RecordingClickEffects);
+        settings.SaveNow();
+        Assert.IsFalse(settings.HasError, settings.StatusText);
+        var saved = _store.Load().Recording;
+        Assert.AreEqual(60, saved.FrameRate);
+        Assert.AreEqual(RecordingQuality.High, saved.Quality);
+        Assert.IsFalse(saved.ShowCursor);
+        Assert.IsFalse(saved.RecordMicrophone);
+        Assert.IsTrue(saved.ShowClickEffects);
+        Assert.AreEqual(RecordingExportFormat.Gif, saved.Format);
+    }
+
+    [STATestMethod]
+    public void UnrelatedSettingsSavesRespectTheLanguageChosenInTheCaptureOverlay()
+    {
+        using var settings = new SettingsViewModel(_store, new FakeCredentialStore(), _ => { });
+        settings.RecordingShowCursor = false;
+        _store.Update(s => s.Translation = s.Translation with { TargetLanguage = "日本語" });
+        settings.SaveNow();
+        Assert.AreEqual("日本語", _store.Load().Translation.TargetLanguage);
+        Assert.AreEqual("日本語", settings.BuildTranslationProfile().TargetLanguage);
+        _store.Update(s => s.Translation = s.Translation with { TargetLanguage = "Deutsch" });
+        settings.RefreshCapturePreferences();
+        Assert.AreEqual("Deutsch", settings.BuildTranslationProfile().TargetLanguage);
+
+        settings.TargetLanguageIndex = Array.IndexOf(SettingsViewModel.TranslationLanguages(), "English");
+        settings.RefreshCapturePreferences();
+        settings.SaveNow();
+        Assert.AreEqual("English", _store.Load().Translation.TargetLanguage);
+        Assert.IsFalse(_store.Load().Recording.ShowCursor);
+    }
+
+    [TestMethod]
+    public void RecordingSaveFailureKeepsMicrophoneOffForThisSessionAndRetriesOnNextEdit()
+    {
+        _store.Update(latest => latest.Recording = latest.Recording with { RecordMicrophone = true });
+        var panel = new RecordingPanelSettings(_store);
+        using (var locked = new FileStream(_store.Path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.ThrowsExactly<IOException>(() => panel.Change(panel.Choices with { RecordMicrophone = false }));
+        }
+        Assert.IsFalse(panel.CreateSelection(new PixelRect(0, 0, 600, 400)).RecordMicrophone);
+        panel.Change(panel.Choices with { ShowClickEffects = true });
+        Assert.IsFalse(_store.Load().Recording.RecordMicrophone);
+        Assert.IsTrue(_store.Load().Recording.ShowClickEffects);
+    }
+
+    [STATestMethod]
+    public void UnrelatedSavesDoNotTouchTheWindowsLogonTask()
+    {
+        var changes = new List<bool>();
+        using var settings = new SettingsViewModel(_store, new FakeCredentialStore(), changes.Add);
+        settings.RecordingMicrophone = !settings.RecordingMicrophone;
+        settings.SaveNow();
+        var oldStartup = settings.StartWithWindows;
+        settings.StartWithWindows = !oldStartup;
+        settings.StartWithWindows = oldStartup;
+        settings.SaveNow();
+        Assert.AreEqual(0, changes.Count);
+        settings.StartWithWindows = !oldStartup;
+        settings.SaveNow();
+        settings.RecordingShowCursor = !settings.RecordingShowCursor;
+        settings.SaveNow();
+        CollectionAssert.AreEqual(new[] { !oldStartup }, changes);
+    }
+
     [STATestMethod]
     public void CredentialWriteFailureStaysVisibleAndRetriesOnlyTheFailedCredential()
     {
@@ -28,6 +202,7 @@ public sealed class SettingsPersistenceTests
         var credentials = new FakeCredentialStore { FailOnceFor = profile.CredentialName };
         var startupUpdates = 0;
         using var settings = new SettingsViewModel(_store, credentials, _ => startupUpdates++);
+        settings.StartWithWindows = !settings.StartWithWindows;
         settings.ApiKey = "test-main-key";
         settings.RacingBaseAddress = "https://race.example.test/v1";
         settings.RacingApiKey = "test-racing-key";

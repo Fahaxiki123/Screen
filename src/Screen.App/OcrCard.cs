@@ -34,7 +34,7 @@ internal sealed record OcrTranslateRequest(
 internal sealed class OcrCard : GlassResultCard, IDisposable
 {
     private readonly IOcrEngine _ocr;
-    private readonly Func<PixelBuffer> _imageProvider;
+    private readonly Func<CancellationToken, Task<PixelBuffer>> _imageProvider;
     private readonly Func<CancellationToken, Task<OcrDocument?>>? _directTextProvider;
     private readonly Func<int>? _revisionProvider;
     private readonly TextBox _text;
@@ -44,6 +44,7 @@ internal sealed class OcrCard : GlassResultCard, IDisposable
     private readonly Ellipse _statusDot;
     private readonly TextBlock _lineCount;
     private readonly Button _editButton;
+    private readonly Button _retryButton;
     private readonly Button _translateButton;
     private readonly Button _copyButton;
     private CancellationTokenSource? _operation;
@@ -59,6 +60,15 @@ internal sealed class OcrCard : GlassResultCard, IDisposable
     public OcrCard(
         IOcrEngine ocr,
         Func<PixelBuffer> imageProvider,
+        Func<CancellationToken, Task<OcrDocument?>>? directTextProvider = null,
+        Func<int>? revisionProvider = null)
+        : this(ocr, _ => Task.FromResult(imageProvider()), directTextProvider, revisionProvider)
+    {
+    }
+
+    public OcrCard(
+        IOcrEngine ocr,
+        Func<CancellationToken, Task<PixelBuffer>> imageProvider,
         Func<CancellationToken, Task<OcrDocument?>>? directTextProvider = null,
         Func<int>? revisionProvider = null)
     {
@@ -181,6 +191,14 @@ internal sealed class OcrCard : GlassResultCard, IDisposable
         _copyButton = CreateCardButton("复制", true);
         _copyButton.MinWidth = 74;
         _copyButton.Click += (_, _) => CopyText();
+        _retryButton = CreateCardButton("重新识别", true);
+        _retryButton.Visibility = Visibility.Collapsed;
+        _retryButton.Click += async (_, _) =>
+        {
+            if (!IsRecognizing && _retryButton.Visibility == Visibility.Visible
+                && (_revisionProvider is null || _revisionProvider() == _lastRevision))
+                await RecognizeAsync();
+        };
         _text.TextChanged += (_, _) =>
         {
             if (_editing)
@@ -188,7 +206,7 @@ internal sealed class OcrCard : GlassResultCard, IDisposable
                 UpdateTextActions();
             }
         };
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Children = { _editButton, _translateButton, _copyButton } };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Children = { _editButton, _translateButton, _copyButton, _retryButton } };
         var footer = new DockPanel();
         DockPanel.SetDock(actions, Dock.Right);
         footer.Children.Add(actions);
@@ -284,6 +302,7 @@ internal sealed class OcrCard : GlassResultCard, IDisposable
         ShowProgress(false);
         SetRecognizing(false);
         SetEditing(false);
+        _retryButton.Visibility = Visibility.Collapsed;
         RestoreCopyLabel();
         _lastRevision = revision;
         _lastDocument = imageDocument;
@@ -315,7 +334,7 @@ internal sealed class OcrCard : GlassResultCard, IDisposable
         _lastWasDirectText = false;
         _lastRevision = capturedRevision;
         _lineCount.Text = "0 行";
-        _editButton.Visibility = _translateButton.Visibility = _copyButton.Visibility = Visibility.Collapsed;
+        _editButton.Visibility = _translateButton.Visibility = _copyButton.Visibility = _retryButton.Visibility = Visibility.Collapsed;
 
         try
         {
@@ -327,8 +346,8 @@ internal sealed class OcrCard : GlassResultCard, IDisposable
             var directDocument = _directTextProvider is null ? null : await _directTextProvider(operation.Token);
             operation.Token.ThrowIfCancellationRequested();
             var isDirectText = directDocument is not null;
-            var document = directDocument ?? await RecognizeAutomaticallyAsync(
-                _ocr, _imageProvider(), purpose: OcrRecognitionPurpose.TextExtraction, cancellationToken: operation.Token);
+            var document = directDocument ?? await RecognizeSelectionAsync(
+                _ocr, _imageProvider, OcrRecognitionPurpose.TextExtraction, operation.Token);
             operation.Token.ThrowIfCancellationRequested();
             if (_revisionProvider is not null && _revisionProvider() != capturedRevision)
             {
@@ -354,6 +373,7 @@ internal sealed class OcrCard : GlassResultCard, IDisposable
             {
                 _text.Clear();
                 SetStatus("识别超时", "识别超时，请重新提取文字。", "Brush.Warning");
+                _retryButton.Visibility = Visibility.Visible;
             }
         }
         catch (Exception exception)
@@ -362,6 +382,7 @@ internal sealed class OcrCard : GlassResultCard, IDisposable
             {
                 _text.Clear();
                 SetStatus("识别失败", exception.Message, "Brush.Danger");
+                _retryButton.Visibility = Visibility.Visible;
             }
         }
         finally
@@ -434,6 +455,21 @@ internal sealed class OcrCard : GlassResultCard, IDisposable
             _progress.BeginAnimation(OpacityProperty, null);
             _progress.Visibility = Visibility.Collapsed;
         }
+    }
+
+    internal static async Task<OcrDocument> RecognizeSelectionAsync(
+        IOcrEngine ocr,
+        Func<CancellationToken, Task<PixelBuffer>> render,
+        OcrRecognitionPurpose purpose,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var image = await render(cancellationToken).ConfigureAwait(false);
+        // The user may have moved the selection or added a privacy mask while
+        // the pixel snapshot was being rendered. Don't submit obsolete pixels.
+        cancellationToken.ThrowIfCancellationRequested();
+        return await RecognizeAutomaticallyAsync(ocr, image, purpose: purpose, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
     }
 
     internal static Task<OcrDocument> RecognizeAutomaticallyAsync(

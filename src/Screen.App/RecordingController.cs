@@ -155,15 +155,29 @@ internal sealed class RecordingController : IDisposable
     {
         // The host owns this controller before any stop input can arrive.
         // Keep the selection border visible through the countdown and handoff.
-        _hook = new LowLevelKeyboardHook(0, requireForegroundWindow: false);
-        _hook.EscapePressed += (_, _) => _control.Dispatcher.BeginInvoke(() => _ = StopAsync());
+        try
+        {
+            _hook = new LowLevelKeyboardHook(0, requireForegroundWindow: false);
+            _hook.EscapePressed += (_, _) => _control.Dispatcher.BeginInvoke(() => _ = StopAsync());
+        }
+        catch (System.ComponentModel.Win32Exception error)
+        {
+            // A missing shortcut must not tear down a recorder that has already started.
+            SimpleLogger.LogWarning($"Recording stop shortcut unavailable ({error.NativeErrorCode}).");
+            _control.StopShortcutUnavailable();
+        }
         if (_showClickEffects)
         {
             try
             {
                 _mouseHook = new LowLevelMouseHook();
-                _mouseHook.LeftButtonDown += (_, point) =>
-                    _control.Dispatcher.BeginInvoke(() => new ClickRippleWindow(point.X, point.Y).Show());
+                _mouseHook.LeftButtonDown += (_, point) => _control.Dispatcher.BeginInvoke(() =>
+                {
+                    if (!_stopSignal.IsRequested && !_recorder.IsPaused
+                        && point.X >= _region.X && point.X < _region.Right
+                        && point.Y >= _region.Y && point.Y < _region.Bottom)
+                        new ClickRippleWindow(point.X, point.Y).Show();
+                });
             }
             catch
             {
@@ -223,10 +237,23 @@ internal sealed class RecordingController : IDisposable
         // Both capture paths observe the same stop boundary immediately. In
         // particular, audio must not keep recording while ffmpeg finalizes.
         _stopSignal.Request();
-        if (_format == RecordingExportFormat.Gif && _control.IsVisible)
+        // Input effects and global Escape belong to capture only. Audio muxing
+        // or GIF conversion may keep the controller alive for several minutes.
+        _mouseHook?.Dispose();
+        _hook?.Dispose();
+        if (_control.IsVisible)
         {
-            _border?.Hide();
-            _control.ShowSavingGif();
+            try
+            {
+                _border?.Hide();
+                _control.ShowSaving(_format);
+            }
+            catch (InvalidOperationException error)
+            {
+                // WPF may already be closing the overlay. Never skip finalizing
+                // the video because its progress indicator is unavailable.
+                SimpleLogger.LogError("Recording progress indicator unavailable", error);
+            }
         }
         _finishTask = Task.Run(() =>
         {
@@ -442,8 +469,6 @@ internal sealed class RecordingController : IDisposable
         _disposed = true;
         try
         {
-            _mouseHook?.Dispose();
-            _hook?.Dispose();
             _audio?.Dispose();
             _recorder.Dispose();
         }

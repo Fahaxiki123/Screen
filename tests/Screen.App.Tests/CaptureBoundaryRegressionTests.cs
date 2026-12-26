@@ -19,6 +19,49 @@ public sealed class CaptureBoundaryRegressionTests
     private static readonly PixelRect Region = new(30, 25, 80, 60);
 
     [TestMethod]
+    public void SelectionKeyboardMovementUsesSourcePixelsClampsAndHonorsEditorMode() => OnSta(() =>
+    {
+        var surface = CreateSurface();
+        Assert.IsFalse(surface.TrySelectionKey(Key.Left, ModifierKeys.None));
+        surface.InitializeCommittedSelection(Region);
+        Assert.IsFalse(surface.TrySelectionKey(Key.Right, ModifierKeys.Control));
+        Assert.IsTrue(surface.TrySelectionKey(Key.Right, ModifierKeys.None));
+        Assert.AreEqual(Region with { X = 31 }, surface.Selection);
+        for (var i = 0; i < 5; i++)
+            Assert.IsTrue(surface.TrySelectionKey(Key.Up, ModifierKeys.Shift));
+        Assert.AreEqual(new PixelRect(31, 0, 80, 60), surface.Selection);
+        Assert.IsTrue(surface.TrySelectionKey(Key.A, ModifierKeys.Control));
+        Assert.AreEqual(new PixelRect(0, 0, Width, Height), surface.Selection);
+    });
+
+    [TestMethod]
+    public void NudgingAMarkIsUndoableAndLeavesTheCaptureAreaUntouched() => OnSta(() =>
+    {
+        var surface = CreateSurface();
+        surface.InitializeCommittedSelection(Region);
+        surface.Tool = CaptureTool.Rectangle;
+        Invoke(surface, "AddAnnotation", new PixelPoint(45, 35), new PixelPoint(70, 57));
+        var original = Items(surface).Single();
+        Invoke(surface, "SelectAnnotation", original.Id);
+        Assert.IsTrue(surface.TrySelectionKey(Key.Right, ModifierKeys.Shift));
+        Assert.AreEqual(original.Bounds.X + 10, Items(surface).Single().Bounds.X);
+        Assert.AreEqual(Region, surface.Selection);
+        surface.Undo();
+        Assert.AreEqual(original.Bounds, Items(surface).Single().Bounds);
+        surface.Redo();
+        Assert.AreEqual(original.Bounds.X + 10, Items(surface).Single().Bounds.X);
+    });
+
+    [TestMethod]
+    [DataRow(100, 200, 400, 150, 50)]
+    [DataRow(-800, 300, 150, -680, -740)]
+    [DataRow(180, 150, 170, 90, 180)]
+    public void PinnedImageZoomKeepsThePixelUnderThePointer(int origin, int width, int next, int cursor, int expected)
+    {
+        Assert.AreEqual(expected, PinWindow.ZoomOrigin(origin, width, next, cursor));
+    }
+
+    [TestMethod]
     public void CommittedSelectionStartsWithoutAnAnnotationTool() => OnSta(() =>
     {
         var surface = CreateSurface();
@@ -283,6 +326,27 @@ public sealed class CaptureBoundaryRegressionTests
         surface.SetTranslatedSelection(null);
         Assert.IsFalse(surface.IsShowingTranslation);
         CollectionAssert.AreEqual(surface.RenderOriginalSelection().Pixels, surface.RenderSelection().Pixels);
+    });
+
+    [TestMethod]
+    public void OcrSnapshotUsesExactCropAndRetainsMasksAcrossEdits() => OnSta(() =>
+    {
+        var surface = CreateSurface();
+        var original = surface.RenderOriginalSelection();
+        var plain = surface.RenderSelectionAsync(CancellationToken.None).GetAwaiter().GetResult();
+        CollectionAssert.AreEqual(original.Pixels, plain.Pixels);
+        Assert.AreEqual(Region.Width * 4, plain.Stride);
+        DrawExportMosaic(surface, AnnotationVariants.MosaicPixelate);
+        surface.Tool = CaptureTool.Rectangle;
+        Invoke(surface, "AddAnnotation", new PixelPoint(40, 32), new PixelPoint(74, 61));
+        var expected = surface.RenderSelection();
+        var rendering = surface.RenderSelectionAsync(CancellationToken.None);
+        surface.Undo();
+        surface.Undo();
+        surface.InitializeCommittedSelection(new PixelRect(3, 4, 11, 13));
+        var masked = rendering.GetAwaiter().GetResult();
+        Assert.IsFalse(original.Pixels.SequenceEqual(masked.Pixels));
+        CollectionAssert.AreEqual(expected.Pixels, masked.Pixels);
     });
 
     [TestMethod]

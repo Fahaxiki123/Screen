@@ -32,13 +32,27 @@ internal sealed class TranslationCard : GlassResultCard
     public event EventHandler? RetranslateRequested;
     public event EventHandler<string>? TargetLanguageChanged;
     public event EventHandler? SwitchToInPlaceRequested;
+    public event Action<int, string>? SourceEditCommitted;
     public string TargetLanguage { get; private set; } = "简体中文";
     public string CurrentSourceText => _sourceText.Text;
     public bool HasSourceLoaded { get; private set; }
     public int SourceRevision { get; private set; } = -1;
     public bool IsSourceEdited => !string.Equals(_sourceText.Text, _originalSourceText, StringComparison.Ordinal);
 
-    public void AcceptSourceEdit() => _originalSourceText = _sourceText.Text;
+    public void CommitSourceEdit()
+    {
+        if (!HasSourceLoaded || !IsSourceEdited || SourceEditCommitted is not { } commit)
+            return;
+        _originalSourceText = _sourceText.Text;
+        commit(SourceRevision, _originalSourceText);
+    }
+
+    protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e)
+    {
+        base.OnPropertyChanged(e);
+        if (e.Property == VisibilityProperty && (Visibility)e.NewValue != Visibility.Visible)
+            CommitSourceEdit();
+    }
 
     private static Brush Token(string key) => (Brush)Application.Current.FindResource(key);
 
@@ -117,7 +131,7 @@ internal sealed class TranslationCard : GlassResultCard
             FontSize = 11.5,
             Foreground = Token("Brush.TextSecondary"),
             Background = Brushes.Transparent,
-            ToolTip = "切换为原位覆盖翻译"
+            ToolTip = "原位翻译按截图中的文字定位，手动修改的原文保留在当前选区"
         };
         _inPlaceSwitch.SetResourceReference(StyleProperty, "CardSecondaryButtonStyle");
         _inPlaceSwitch.Click += (_, _) => SwitchToInPlaceRequested?.Invoke(this, EventArgs.Empty);
@@ -297,6 +311,8 @@ internal sealed class TranslationCard : GlassResultCard
         _targetLanguage.Text = targetLanguage;
         if (!preserveSource)
         {
+            // The toolbar can start a new translation without closing this card.
+            CommitSourceEdit();
             _sourceLanguage.Text = "自动识别";
             _originalSourceText = string.Empty;
             _sourceText.Text = string.Empty;
@@ -345,11 +361,11 @@ internal sealed class TranslationCard : GlassResultCard
         Visibility = Visibility.Visible;
     }
 
-    public void SetSourceText(string text, int sourceRevision = -1)
+    public void SetSourceText(string text, int sourceRevision = -1, bool editedDraft = false)
     {
         _originalSourceText = text ?? string.Empty;
         _sourceText.Text = _originalSourceText;
-        HasSourceLoaded = !string.IsNullOrWhiteSpace(_originalSourceText);
+        HasSourceLoaded = editedDraft || !string.IsNullOrWhiteSpace(_originalSourceText);
         if (sourceRevision >= 0)
         {
             SourceRevision = sourceRevision;
@@ -358,6 +374,11 @@ internal sealed class TranslationCard : GlassResultCard
         if (!HasSourceLoaded)
         {
             SetSourceVisible(false);
+        }
+        else if (editedDraft && string.IsNullOrWhiteSpace(_originalSourceText))
+        {
+            // A deliberately emptied draft remains editable, even when reopened.
+            SetSourceVisible(true);
         }
     }
 

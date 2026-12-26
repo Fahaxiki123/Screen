@@ -18,6 +18,7 @@ internal sealed class RecordingCountdownWindow : Window
     private readonly Ellipse _pulseRing;
     private readonly ScaleTransform _numberScale = new(1, 1);
     private readonly DispatcherTimer _timer;
+    private LowLevelKeyboardHook? _cancelHook;
     private int _remaining = 3;
 
     public RecordingCountdownWindow(PixelRect region)
@@ -34,8 +35,8 @@ internal sealed class RecordingCountdownWindow : Window
         UseLayoutRounding = true;
 
         // The persistent recording border already dims the desktop. This window
-        // only hosts the 88-DIP orb and the largest frame of its expanding ring.
-        Width = Height = 132;
+        // only hosts the 88-DIP orb, expanding ring and cancellation hint.
+        Width = Height = 152;
         var center = new NativeMethods.NativePoint(region.X + region.Width / 2, region.Y + region.Height / 2);
         double scale = NativeMethods.GetDpiAtPoint(center) / 96d;
         int extent = (int)Math.Ceiling(Width * scale);
@@ -90,6 +91,24 @@ internal sealed class RecordingCountdownWindow : Window
         Canvas.SetLeft(orb, (Width - orb.Width) / 2);
         Canvas.SetTop(orb, (Height - orb.Height) / 2);
         canvas.Children.Add(orb);
+        var hint = new Border
+        {
+            Width = 84,
+            Height = 23,
+            CornerRadius = new CornerRadius(11),
+            Background = new SolidColorBrush(Color.FromArgb(200, 24, 25, 30)),
+            Child = new TextBlock
+            {
+                Text = "Esc 取消",
+                Foreground = Brushes.White,
+                FontSize = 12,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+        Canvas.SetLeft(hint, (Width - hint.Width) / 2);
+        Canvas.SetTop(hint, (Height + orb.Height) / 2 + 5);
+        canvas.Children.Add(hint);
         RecordingRegionWindow.Attach(this, canvas, bounds);
 
         _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
@@ -107,12 +126,25 @@ internal sealed class RecordingCountdownWindow : Window
 
         Loaded += (_, _) =>
         {
+            // The orb does not take focus, so listen only during the countdown.
+            try
+            {
+                _cancelHook = new LowLevelKeyboardHook(0, requireForegroundWindow: false);
+                _cancelHook.EscapePressed += (_, _) => Dispatcher.InvokeAsync(Cancel, DispatcherPriority.Input);
+            }
+            catch (System.ComponentModel.Win32Exception error)
+            {
+                SimpleLogger.LogWarning($"Recording cancellation shortcut unavailable ({error.NativeErrorCode}).");
+                hint.Visibility = Visibility.Collapsed;
+            }
             PlayBeatAnimation();
             _timer.Start();
         };
         Closed += (_, _) =>
         {
             _timer.Stop();
+            _cancelHook?.Dispose();
+            _cancelHook = null;
             _completion.TrySetResult(false);
         };
     }
@@ -143,10 +175,14 @@ internal sealed class RecordingCountdownWindow : Window
     public Task<bool> Completion => _completion.Task;
 
     /// <summary>Stops the countdown and closes; idempotent and cancel-safe.</summary>
-    public void Finish()
+    public void Finish() => Complete(start: true);
+
+    internal void Cancel() => Complete(start: false);
+
+    private void Complete(bool start)
     {
         _timer.Stop();
-        if (_completion.TrySetResult(true))
+        if (_completion.TrySetResult(start))
             Close();
     }
 }

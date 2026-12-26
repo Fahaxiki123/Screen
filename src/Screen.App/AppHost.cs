@@ -15,7 +15,7 @@ internal sealed class AppHost : IDisposable
     private static readonly CompositeFormat TrayBalloonTitleFormat =
         CompositeFormat.Parse(UpdateStrings.TrayBalloonTitleFormat);
 
-    private readonly JsonSettingsStore _settingsStore = new();
+    private readonly JsonSettingsStore _settingsStore;
     private readonly CredentialService _credentialService = new();
     private readonly StartupService _startupService = new();
     private readonly GitHubAppUpdateService _updateService;
@@ -38,35 +38,21 @@ internal sealed class AppHost : IDisposable
     private readonly Forms.ContextMenuStrip _trayAnchor = new();
     private readonly CancellationTokenSource _lifetime = new();
     private RecordingController? _recordingController;
+    private CaptureOverlayWindow? _recordingOverlay;
     private bool _recordingFlowActive;
-    private bool _settingsLoadFailed;
+    private readonly bool _settingsLoadFailed;
     private bool _sessionEventsAttached;
     private bool _exiting;
 
-    public AppHost()
+    public AppHost(StartupSettings startup)
     {
-        try
-        {
-            if (_settingsStore.TryMigrateLegacyDefaultProvider())
-            {
-                SimpleLogger.LogInfo("Migrated legacy translation settings.");
-            }
-            _settings = _settingsStore.Load();
-        }
-        catch (Exception exception) when (exception is System.IO.IOException or UnauthorizedAccessException)
-        {
-            // A transient lock on settings.json (antivirus, search indexer)
-            // must not take the tray app down. Run on in-memory defaults; all
-            // later persistence goes through Update(), which reloads from
-            // disk, so this snapshot can never overwrite the user's settings.
-            _settings = new AppSettings();
-            _settingsLoadFailed = true;
-            SimpleLogger.LogWarning($"Settings load failed, using defaults: {exception.Message}");
-        }
-        _updateService = new GitHubAppUpdateService(_settingsStore);
+        _settingsStore = startup.Store;
+        _settings = startup.Settings;
+        _settingsLoadFailed = startup.LoadFailed;
+        _updateService = new GitHubAppUpdateService(_settingsStore, initialSettings: _settings);
         _hotKeyWindow = new HotKeyWindow();
         _captureService = new HybridScreenCaptureService(deferPrimaryUntilWarmed: true);
-        _pinWindowManager = new PinWindowManager();
+        _pinWindowManager = new PinWindowManager(_settingsStore);
         _pinWindowManager.ClickThroughEnabled += (_, _) => ShowFirstClickThroughHint();
         _ocrEngine = new SmartOcrEngine(
             new PaddleOcrEngine(),
@@ -136,7 +122,7 @@ internal sealed class AppHost : IDisposable
         var shortcutsRegistered = RegisterConfiguredShortcuts(showBalloonOnFailure: false);
         if (!shortcutsRegistered)
         {
-            _ = RetryInitialShortcutRegistrationAsync(_lifetime.Token);
+            _ = RetryShortcutRegistrationAsync(_lifetime.Token);
         }
         if (!_settingsLoadFailed)
         {
@@ -150,6 +136,7 @@ internal sealed class AppHost : IDisposable
             });
         }
         SystemEvents.SessionSwitch += OnSessionSwitch;
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _sessionEventsAttached = true;
         _ = WarmUpAfterStartupAsync(_lifetime.Token);
         _ = RunBackgroundUpdateCheckAsync(_lifetime.Token);
@@ -219,6 +206,10 @@ internal sealed class AppHost : IDisposable
         if (_recordingFlowActive)
         {
             persistentBorder?.Close();
+            if (WindowActivation.TryRaiseSelection(_recordingOverlay))
+            {
+                return;
+            }
             HintToastWindow.Show("已有录制正在进行");
             return;
         }
@@ -255,11 +246,12 @@ internal sealed class AppHost : IDisposable
                 overlay.RecordingRegionConfirmed += (_, selected) => confirmation.TrySetResult(selected);
                 overlay.Closed += (_, _) =>
                 {
+                    _recordingOverlay = null;
                     overlay = null;
                     confirmation.TrySetResult(null);
                 };
-                overlay.Show();
-                overlay?.Activate();
+                _recordingOverlay = overlay;
+                WindowActivation.ShowTopmost(overlay);
                 selection = await confirmation.Task;
                 if (selection is null || overlay is null)
                 {
@@ -296,6 +288,7 @@ internal sealed class AppHost : IDisposable
         }
         finally
         {
+            _recordingOverlay = null;
             _recordingController = null;
             _recordingFlowActive = false;
             overlay?.Close();
@@ -517,7 +510,7 @@ internal sealed class AppHost : IDisposable
         return allRegistered;
     }
 
-    private async Task RetryInitialShortcutRegistrationAsync(CancellationToken cancellationToken)
+    private async Task RetryShortcutRegistrationAsync(CancellationToken cancellationToken)
     {
         int[] delaysMs = [2000, 5000, 10000];
         for (var attempt = 0; attempt < delaysMs.Length; attempt++)
@@ -543,11 +536,13 @@ internal sealed class AppHost : IDisposable
                 return;
             }
 
-            var succeeded = await dispatcher.InvokeAsync(() =>
-                _exiting || _settingsWindow is not null || RegisterConfiguredShortcuts(force: false, showBalloonOnFailure: isFinalAttempt));
-            if (succeeded)
+            bool? succeeded = await dispatcher.InvokeAsync<bool?>(() =>
+                _exiting || _settingsWindow is not null ? null : RegisterConfiguredShortcuts(force: false, showBalloonOnFailure: isFinalAttempt));
+            if (succeeded is null)
+                return;
+            if (succeeded.Value)
             {
-                SimpleLogger.LogInfo($"Shortcuts recovered on startup retry #{attempt + 1}.");
+                SimpleLogger.LogInfo($"Shortcuts recovered on retry #{attempt + 1}.");
                 return;
             }
         }
@@ -594,36 +589,11 @@ internal sealed class AppHost : IDisposable
                     }));
             }
 
-            // Stage 1: warm OS/AV image caches for unsigned DXGI/Vortice assemblies in an
-            // isolated child process so LdrpLoaderLock never stalls the main UI/hotkey thread,
-            // then enable the live DXGI primary capture path.
-            await AssemblyPreloadWorker.RunStageAsync(
-                AssemblyPreloadWorker.CaptureStage,
-                "DXGI capture",
-                cancellationToken).ConfigureAwait(false);
-            if (_exiting || cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-
-            await _captureService.WarmUpAsync(cancellationToken).ConfigureAwait(false);
-            if (_exiting || cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-
-            // Stage 2: warm OS/AV image caches for OCR & Settings icon assemblies in an isolated
-            // child process without loading the ~400 MB ONNX models or stalling F4.
-            await Task.Delay(500, cancellationToken).ConfigureAwait(false);
-            if (_exiting || cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-
-            await AssemblyPreloadWorker.RunStageAsync(
-                AssemblyPreloadWorker.OcrStage,
-                "OCR",
-                cancellationToken).ConfigureAwait(false);
+            // Neither path should wait for the other's process, DLL scans or graphics driver.
+            await Task.WhenAll(
+                WarmUpCaptureAsync(cancellationToken),
+                AssemblyPreloadWorker.RunStageAsync(AssemblyPreloadWorker.OcrStage, "OCR", cancellationToken))
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -634,15 +604,30 @@ internal sealed class AppHost : IDisposable
         }
     }
 
+    private async Task WarmUpCaptureAsync(CancellationToken cancellationToken)
+    {
+        await AssemblyPreloadWorker.RunStageAsync(
+            AssemblyPreloadWorker.CaptureStage, "DXGI capture", cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        await _captureService.WarmUpAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     private void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
     {
-        if (_exiting || e.Reason is not (SessionSwitchReason.SessionUnlock or SessionSwitchReason.ConsoleConnect))
-        {
-            return;
-        }
+        if (e.Reason is SessionSwitchReason.SessionUnlock or SessionSwitchReason.ConsoleConnect or SessionSwitchReason.RemoteConnect)
+            RefreshAfterResume();
+    }
 
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume)
+            RefreshAfterResume();
+    }
+
+    private void RefreshAfterResume()
+    {
         var dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.HasShutdownStarted)
+        if (_exiting || dispatcher is null || dispatcher.HasShutdownStarted)
         {
             return;
         }
@@ -655,7 +640,9 @@ internal sealed class AppHost : IDisposable
             }
             _captureService.ReleaseSessions();
             _hotKeyWindow.RefreshHookIfNeeded();
-            RegisterConfiguredShortcuts(force: true, showBalloonOnFailure: false);
+            // The settings dialog owns its live bindings until it closes.
+            if (_settingsWindow is null && !RegisterConfiguredShortcuts(force: true, showBalloonOnFailure: false))
+                _ = RetryShortcutRegistrationAsync(_lifetime.Token);
             _ = _captureService.WarmUpAsync(_lifetime.Token);
         }));
     }
@@ -802,6 +789,7 @@ internal sealed class AppHost : IDisposable
         if (_sessionEventsAttached)
         {
             SystemEvents.SessionSwitch -= OnSessionSwitch;
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             _sessionEventsAttached = false;
         }
         _recordingController?.Dispose();

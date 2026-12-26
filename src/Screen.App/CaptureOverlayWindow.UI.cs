@@ -99,8 +99,12 @@ internal sealed partial class CaptureOverlayWindow
         }
         row.Children.Add(Separator());
         ToolbarButton(row, "pin", "贴图到桌面", Pin);
-        ToolbarButton(row, "ocr", "提取文字", ShowOcr);
+        var ocrButton = ToolbarButton(row, "ocr", "提取文字", ShowOcr);
         translationButton = ToolbarButton(row, "translate", "按当前语种翻译 · 右键选择语种", TranslateWithCurrentLanguage);
+        // The common select-first flow bypasses the mode bar. Warm only the
+        // local model as the pointer approaches either text action.
+        ocrButton.MouseEnter += (_, _) => _ = _ocrEngine.WarmUpAsync();
+        translationButton.MouseEnter += (_, _) => _ = _ocrEngine.WarmUpAsync();
         translationButton.MouseRightButtonUp += (_, e) =>
         {
             ToggleTranslationMenu(this, new RoutedEventArgs());
@@ -118,17 +122,17 @@ internal sealed partial class CaptureOverlayWindow
         ToolbarButton(row, "video", "录制此区域", StartRegionRecording);
         row.Children.Add(Separator());
         var undo = ToolbarButton(row, "undo", "撤销 · Ctrl+Z · 右键重做", (_, _) => _surface.Undo(), GlassMotion.Rotate);
-        AddMenuAction(undo, "重做", () => _surface.Redo(), "Ctrl+Y");
+        AddMenuAction(undo, "重做", () => _surface.Redo(), "Ctrl+Y / Ctrl+Shift+Z");
         ToolbarButton(row, "save", "另存为 PNG · Ctrl+S", Save, GlassMotion.Dip);
         ToolbarButton(row, "close", "取消截图 · Esc", (_, _) => Close()).Foreground = FindResourceBrush("Brush.Danger");
 
         var finishContent = new StackPanel { Orientation = Orientation.Horizontal };
         finishContent.Children.Add(AppleVectorIcons.Create("check", 17));
-        finishContent.Children.Add(new TextBlock { Text = "完成", Margin = new Thickness(4, 0, 0, 0) });
+        finishContent.Children.Add(new TextBlock { Text = "复制", Margin = new Thickness(4, 0, 0, 0) });
         var finish = new Button
         {
             Content = finishContent,
-            ToolTip = "完成并复制 · Enter",
+            ToolTip = "完成并复制 · Enter / Ctrl+C",
             Margin = new Thickness(4, 0, 0, 0),
             Style = (Style)Application.Current.FindResource("CardPrimaryButtonStyle")
         };
@@ -232,11 +236,8 @@ internal sealed partial class CaptureOverlayWindow
 
     private SquircleGlassBorder BuildRecordingPanel()
     {
-        var defaults = _settingsStore.Load().Recording;
-        _showCursorChoice = defaults.ShowCursor;
-        _showClickEffectsChoice = defaults.ShowClickEffects;
-        _recordSystemAudioChoice = defaults.RecordSystemAudio;
-        _recordMicrophoneChoice = defaults.RecordMicrophone;
+        var settings = new RecordingPanelSettings(_settingsStore);
+        _recordingSettings = settings;
 
         var row = new StackPanel { Orientation = Orientation.Horizontal };
         var segments = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(2) };
@@ -288,7 +289,8 @@ internal sealed partial class CaptureOverlayWindow
 
         void Refresh(bool instant = false)
         {
-            bool audioAvailable = _recordingFormat == RecordingExportFormat.Mp4;
+            var choices = settings.Choices;
+            bool audioAvailable = choices.Format == RecordingExportFormat.Mp4;
             track.Select(audioAvailable ? mp4 : gif, instant);
             mp4.Foreground = FindResourceBrush(audioAvailable ? "Brush.Accent" : "Brush.TextSecondary");
             gif.Foreground = FindResourceBrush(audioAvailable ? "Brush.TextSecondary" : "Brush.Accent");
@@ -297,26 +299,38 @@ internal sealed partial class CaptureOverlayWindow
             speakerLabel.Text = audioAvailable ? "系统声音" : "无音轨";
             startLabel.Text = audioAvailable ? "开始录制" : "录制 GIF";
             AutomationProperties.SetName(start, startLabel.Text);
-            UpdateOption(speaker, audioAvailable && _recordSystemAudioChoice, audioAvailable, instant);
-            UpdateOption(mic, audioAvailable && _recordMicrophoneChoice, audioAvailable, instant);
-            UpdateOption(ripple, _showClickEffectsChoice, true, instant);
-            speaker.ToolTip = audioAvailable ? "录制系统声音" : "GIF 没有音轨";
-            mic.ToolTip = audioAvailable ? "录制麦克风声音" : "GIF 没有音轨";
+            UpdateOption(speaker, audioAvailable && choices.RecordSystemAudio, audioAvailable, instant);
+            UpdateOption(mic, audioAvailable && choices.RecordMicrophone, audioAvailable, instant);
+            UpdateOption(ripple, choices.ShowClickEffects, true, instant);
         }
-        mp4.Click += (_, _) => { _recordingFormat = RecordingExportFormat.Mp4; Refresh(); };
-        gif.Click += (_, _) => { _recordingFormat = RecordingExportFormat.Gif; Refresh(); };
+
+        void Change(RecordingProfile choices)
+        {
+            try
+            {
+                settings.Change(choices);
+            }
+            catch (Exception exception)
+            {
+                SimpleLogger.LogError("Failed to save recording preferences", exception);
+                HintToastWindow.Show("录屏偏好保存失败，更改仅对本次录制生效");
+            }
+            Refresh();
+        }
+
+        mp4.Click += (_, _) => Change(settings.Choices with { Format = RecordingExportFormat.Mp4 });
+        gif.Click += (_, _) => Change(settings.Choices with { Format = RecordingExportFormat.Gif });
         segments.PreviewKeyDown += (_, e) =>
         {
             if (e.Key is not (Key.Left or Key.Right))
                 return;
-            _recordingFormat = e.Key == Key.Left ? RecordingExportFormat.Mp4 : RecordingExportFormat.Gif;
-            (_recordingFormat == RecordingExportFormat.Mp4 ? mp4 : gif).Focus();
-            Refresh();
+            Change(settings.Choices with { Format = e.Key == Key.Left ? RecordingExportFormat.Mp4 : RecordingExportFormat.Gif });
+            (e.Key == Key.Left ? mp4 : gif).Focus();
             e.Handled = true;
         };
-        speaker.Click += (_, _) => { _recordSystemAudioChoice = !_recordSystemAudioChoice; Refresh(); };
-        mic.Click += (_, _) => { _recordMicrophoneChoice = !_recordMicrophoneChoice; Refresh(); };
-        ripple.Click += (_, _) => { _showClickEffectsChoice = !_showClickEffectsChoice; Refresh(); };
+        speaker.Click += (_, _) => Change(settings.Choices with { RecordSystemAudio = !settings.Choices.RecordSystemAudio });
+        mic.Click += (_, _) => Change(settings.Choices with { RecordMicrophone = !settings.Choices.RecordMicrophone });
+        ripple.Click += (_, _) => Change(settings.Choices with { ShowClickEffects = !settings.Choices.ShowClickEffects });
         Refresh(instant: true);
         // Very narrow displays keep the same single-row arrangement.
         var fit = new Viewbox { Child = row, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly };
@@ -367,7 +381,9 @@ internal sealed partial class CaptureOverlayWindow
         background.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(background.Color, color, duration));
         option.Foreground = FindResourceBrush(active ? "Brush.Accent" : "Brush.OverlayTextDim");
         option.IsEnabled = available;
-        AutomationProperties.SetItemStatus(option, available ? active ? "已开启" : "已关闭" : "无音轨");
+        var status = available ? active ? "已开启" : "已关闭" : "无音轨";
+        AutomationProperties.SetItemStatus(option, status);
+        option.ToolTip = available ? $"{AutomationProperties.GetName(option)}{status}，更改会自动保存" : "GIF 没有音轨";
     }
 
     private static Border Separator() => new()

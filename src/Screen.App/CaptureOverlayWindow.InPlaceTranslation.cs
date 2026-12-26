@@ -123,8 +123,7 @@ internal sealed partial class CaptureOverlayWindow
 
     private void OnOcrCardRecognitionCompleted(OcrCompletedEventArgs args)
     {
-        var requireCloud = SelectionTextCache.RequiresCloudTranslationOcr(_settingsStore.Load(), _credentialService);
-        var cloudSatisfied = !requireCloud || args.Document.UsedOnlineService;
+        var cloudSatisfied = args.Document.UsedOnlineService;
         _textCache.TryStoreCardSource(
             args.Revision,
             args.FormattedText,
@@ -258,8 +257,10 @@ internal sealed partial class CaptureOverlayWindow
             return;
         }
 
-        var source = _surface.RenderSelection();
-        var requireCloud = SelectionTextCache.RequiresCloudTranslationOcr(settings, _credentialService);
+        var selection = _surface.Selection;
+        var requireCloud = _textCache.TryGetImageOcr(false, out var prior) && !prior.CloudSatisfied
+            && await Task.Run(() => SelectionTextCache.RequiresCloudTranslationOcr(settings, _credentialService), token);
+        token.ThrowIfCancellationRequested();
         OcrDocument document;
         if (_textCache.TryGetImageOcr(requireCloud, out var cachedOcr))
         {
@@ -268,8 +269,8 @@ internal sealed partial class CaptureOverlayWindow
         else
         {
             // 原位覆盖必须锚定可靠像素坐标，始终走图像 OCR，不复用 UIA 文本。
-            document = await OcrCard.RecognizeAutomaticallyAsync(
-                _ocrEngine, source, purpose: OcrRecognitionPurpose.Translation, cancellationToken: token);
+            document = await OcrCard.RecognizeSelectionAsync(
+                _ocrEngine, _surface.RenderSelectionAsync, OcrRecognitionPurpose.Translation, token);
             token.ThrowIfCancellationRequested();
             if (capturedRevision != _textCache.Revision)
             {
@@ -280,14 +281,15 @@ internal sealed partial class CaptureOverlayWindow
             _textCache.TryStoreCardSource(capturedRevision, formatted, document.LanguageTag, document.ProviderName, cloudSatisfied: true);
         }
 
-        var regions = InPlaceTranslationLayout.CreateRegions(document, source.Width, source.Height);
+        var regions = await Task.Run(
+            () => InPlaceTranslationLayout.CreateRegions(document, selection.Width, selection.Height), token);
+        token.ThrowIfCancellationRequested();
         if (regions.Count == 0)
         {
             SetInPlaceStatus("未识别到可翻译文字 · 可调整选区后重试");
             return;
         }
         SetInPlaceStatus($"正在翻译 · 0/{regions.Count}");
-        var credentials = TranslationCredentialStore.ReadSaved(settings.Translation, _credentialService);
         var profile = settings.Translation with { TargetLanguage = targetLanguage };
 
         TranslatedRegion[] translated;
@@ -298,18 +300,18 @@ internal sealed partial class CaptureOverlayWindow
         {
             var progress = new Progress<int>(done =>
             {
-                if (!operation.IsCancellationRequested && ReferenceEquals(_translationOperation, operation))
+                if (_translationBusy && !operation.IsCancellationRequested && ReferenceEquals(_translationOperation, operation))
                 {
                     SetInPlaceStatus($"正在翻译 · {Math.Min(done, regions.Count)}/{regions.Count}");
                 }
             });
-            var batchResult = await batchProvider.TranslateBatchAsync(
+            var batchResult = await Task.Run(() => batchProvider.TranslateBatchAsync(
                 regions.Select(region => region.Text).ToArray(),
                 document.LanguageTag,
                 profile,
-                credentials,
+                TranslationCredentialStore.ReadForRequest(profile, _credentialService),
                 progress,
-                token);
+                token), token);
             token.ThrowIfCancellationRequested();
             if (batchResult.Texts.Count != regions.Count || batchResult.Texts.Any(string.IsNullOrWhiteSpace))
             {
@@ -327,6 +329,8 @@ internal sealed partial class CaptureOverlayWindow
         }
         else
         {
+            var credentials = await Task.Run(() => TranslationCredentialStore.ReadForRequest(profile, _credentialService), token);
+            token.ThrowIfCancellationRequested();
             using var batch = CancellationTokenSource.CreateLinkedTokenSource(token);
             using var slots = new SemaphoreSlim(3);
             var completed = 0;
@@ -337,8 +341,8 @@ internal sealed partial class CaptureOverlayWindow
                 await slots.WaitAsync(batch.Token);
                 try
                 {
-                    var result = await _translationProvider.TranslateAsync(
-                        region.Text, document.LanguageTag, profile, credentials, cancellationToken: batch.Token);
+                    var result = await Task.Run(() => _translationProvider.TranslateAsync(
+                        region.Text, document.LanguageTag, profile, credentials, cancellationToken: batch.Token), batch.Token);
                     batch.Token.ThrowIfCancellationRequested();
                     if (string.IsNullOrWhiteSpace(result.Text))
                     {
@@ -370,7 +374,12 @@ internal sealed partial class CaptureOverlayWindow
             return;
         }
 
-        var rendered = InPlaceTranslationRenderer.Render(_surface.RenderOriginalSelection(), translated);
+        var rendered = await InPlaceTranslationRenderer.RenderAsync(_frame.ToPixelBuffer(), selection, translated, token);
+        token.ThrowIfCancellationRequested();
+        if (!ReferenceEquals(_translationOperation, operation) || capturedRevision != _textCache.Revision)
+        {
+            return;
+        }
         var combinedText = string.Join(Environment.NewLine + Environment.NewLine, translated.Select(region => region.Text));
         var combinedSource = string.Join(Environment.NewLine + Environment.NewLine, regions.Select(region => region.Text));
         var detail = usedFallback ? $"原位覆盖完成 · 已使用备用服务（{providerName}）" : $"原位覆盖完成 · {providerName}";

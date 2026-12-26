@@ -9,6 +9,48 @@ namespace Screen.App;
 /// </summary>
 internal sealed partial class CaptureSurface
 {
+    internal bool TrySelectionKey(Key key, ModifierKeys modifiers)
+    {
+        if (IsMouseCaptured || !ShowSelectionChrome || IsProcessing)
+            return false;
+        if (key == Key.A && modifiers == ModifierKeys.Control)
+        {
+            ClearAnnotationSelection();
+            InitializeCommittedSelection(new PixelRect(0, 0, _frame.Width, _frame.Height));
+            return true;
+        }
+        if (!_selectionCommitted || modifiers is not (ModifierKeys.None or ModifierKeys.Shift))
+            return false;
+        var step = modifiers == ModifierKeys.Shift ? 10 : 1;
+        var dx = key == Key.Left ? -step : key == Key.Right ? step : 0;
+        var dy = key == Key.Up ? -step : key == Key.Down ? step : 0;
+        if (dx == 0 && dy == 0)
+            return false;
+
+        if (AllowAnnotationEditing && _selectedAnnotationId is Guid id &&
+            _annotations.FirstOrDefault(item => item.Id == id) is { } item)
+        {
+            var bounds = GetVisualBounds(item);
+            dx = dx == 0 ? 0 : ClampDelta(dx, Selection.X - bounds.X, Selection.Right - bounds.Right);
+            dy = dy == 0 ? 0 : ClampDelta(dy, Selection.Y - bounds.Y, Selection.Bottom - bounds.Bottom);
+            if (dx != 0 || dy != 0)
+            {
+                var before = CaptureAnnotationSnapshot();
+                ReplaceAnnotation(OffsetItem(item, dx, dy));
+                RecordAnnotationEdit(before);
+            }
+            return true;
+        }
+        var moved = Selection with
+        {
+            X = Math.Clamp(Selection.X + dx, 0, _frame.Width - Selection.Width),
+            Y = Math.Clamp(Selection.Y + dy, 0, _frame.Height - Selection.Height)
+        };
+        if (moved != Selection)
+            InitializeCommittedSelection(moved);
+        return true;
+    }
+
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
         base.OnMouseWheel(e);

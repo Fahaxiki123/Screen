@@ -141,6 +141,54 @@ public sealed class ScrollCaptureCompletionRegressionTests
     }
 
     [TestMethod]
+    [DataRow((int)ScrollCaptureFinishAction.Copy)]
+    [DataRow((int)ScrollCaptureFinishAction.Edit)]
+    [DataRow((int)ScrollCaptureFinishAction.Save)]
+    public async Task CancellingSaveAsKeepsTheResultForAnExplicitFollowUp(int nextAction)
+    {
+        var requested = (ScrollCaptureFinishAction)nextAction;
+        var document = Document(128, 180);
+        var reads = 0;
+        var sequence = new ScrollCaptureSequence(_ =>
+        {
+            reads++;
+            return Task.FromResult(document);
+        }, (_, _) => Task.CompletedTask);
+        var attempts = new List<(ScrollCaptureFinishAction Action, PixelBuffer Image)>();
+        using var controller = new ScrollCaptureController(
+            new SelectionRegion(new PixelRect(0, 0, document.Width, document.Height), null),
+            new JsonSettingsStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.json")), sequence,
+            (action, image) =>
+            {
+                attempts.Add((action, image));
+                if (attempts.Count == 1)
+                    return null;
+                return (action, null);
+            });
+        int completed = 0, cancelled = 0;
+        controller.Completed += (_, _) => completed++;
+        controller.Cancelled += (_, _) => cancelled++;
+
+        await controller.FinishAsync(ScrollCaptureFinishAction.Save);
+        Assert.AreEqual(0, completed);
+        Assert.AreEqual(0, cancelled);
+        Assert.HasCount(1, attempts);
+        Assert.AreEqual(ScrollCaptureFinishAction.Save, attempts[0].Action);
+        Assert.IsTrue(sequence.CancellationToken.IsCancellationRequested);
+        var originalReads = reads;
+        if (requested == ScrollCaptureFinishAction.Save)
+            await controller.RetryOutputAsync();
+        else
+            await controller.FinishAsync(requested);
+        Assert.HasCount(2, attempts);
+        Assert.AreEqual(requested, attempts[1].Action);
+        Assert.AreSame(attempts[0].Image, attempts[1].Image);
+        Assert.AreEqual(originalReads, reads);
+        Assert.AreEqual(1, completed);
+        Assert.AreEqual(0, cancelled);
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task OutputFailureRetainsTheSameStitchedImageForRetry(bool firstAttemptSaves)

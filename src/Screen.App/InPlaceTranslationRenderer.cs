@@ -12,14 +12,30 @@ internal static class InPlaceTranslationRenderer
 {
     private static readonly Typeface TranslationTypeface = new(new FontFamily("Segoe UI, Microsoft YaHei UI"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
 
+    public static Task<PixelBuffer> RenderAsync(
+        PixelBuffer frame, PixelRect selection, IReadOnlyList<TranslatedRegion> regions, CancellationToken token)
+    {
+        var clipped = selection.Intersect(new PixelRect(0, 0, frame.Width, frame.Height));
+        return WpfImageWorker.RenderAsync(() => RenderCore(frame, frame.Crop(clipped), clipped, regions, token), token);
+    }
+
     public static PixelBuffer Render(PixelBuffer source, IReadOnlyList<TranslatedRegion> regions)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(regions);
         var result = new PixelBuffer((byte[])source.Pixels.Clone(), source.Width, source.Height, source.Stride);
         var imageBounds = new PixelRect(0, 0, source.Width, source.Height);
+        return RenderCore(source, result, imageBounds, regions, CancellationToken.None);
+    }
+
+    private static PixelBuffer RenderCore(
+        PixelBuffer source, PixelBuffer result, PixelRect selection,
+        IReadOnlyList<TranslatedRegion> regions, CancellationToken token)
+    {
+        var imageBounds = new PixelRect(0, 0, result.Width, result.Height);
         foreach (var region in regions)
         {
+            token.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(region.Text))
             {
                 continue;
@@ -30,7 +46,9 @@ internal static class InPlaceTranslationRenderer
                 continue;
             }
 
-            var background = SampleBackground(source, bounds);
+            // Read unmodified pixels from the frame, write only to the cropped
+            // result. No second full selection copy is needed for overlapping text.
+            var background = SampleBackground(source, bounds with { X = bounds.X + selection.X, Y = bounds.Y + selection.Y });
             var luminance = 0.2126 * Linear(background.R) + 0.7152 * Linear(background.G) + 0.0722 * Linear(background.B);
             var foreground = new SolidColorBrush(luminance > 0.179 ? Colors.Black : Colors.White);
             var padding = Math.Min(2, Math.Min(bounds.Width, bounds.Height) * 0.06);

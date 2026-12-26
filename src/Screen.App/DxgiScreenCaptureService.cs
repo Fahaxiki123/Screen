@@ -298,7 +298,9 @@ internal sealed class DxgiScreenCaptureService : IScreenCaptureService
         public CaptureFrame Capture(CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var acquire = _duplication.AcquireNextFrame(120, out var frameInfo, out var desktopResource);
+            // An unchanged desktop may never produce another frame. A cached session can
+            // reuse its last frame, and a new one can fall back to GDI after two 60 Hz frames.
+            var acquire = _duplication.AcquireNextFrame(_lastFrame is null ? 34u : 8u, out var frameInfo, out var desktopResource);
             if (acquire.Failure)
             {
                 if (acquire == Vortice.DXGI.ResultCode.WaitTimeout)

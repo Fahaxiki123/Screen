@@ -6,6 +6,38 @@ namespace Screen.Core.Tests;
 public sealed class ScrollStitchRegressionTests
 {
     [TestMethod]
+    public void InteriorCutIgnoresIncompleteRepaintsOnBothExposedEdges()
+    {
+        const int distance = 131;
+        var page = Pattern(384, 480 + distance);
+        var first = page.Crop(new PixelRect(0, 0, page.Width, 480));
+        var second = page.Crop(new PixelRect(0, distance, page.Width, 480));
+        PaintRows(first, 474, 6, 255);
+        PaintRows(second, 0, 7, 246);
+        var result = new VerticalScrollStitcher().Stitch([first, second]);
+        Assert.IsTrue(result.IsComplete, result.FailureReason);
+        CollectionAssert.AreEqual(page.Pixels, result.Image.Pixels);
+    }
+
+    [TestMethod]
+    public void BlankOverlapNeedsAVisuallyVerifiableIntermediateViewport()
+    {
+        var page = Pattern(280, 760);
+        PaintRows(page, 300, 160, 255);
+        var first = page.Crop(new PixelRect(0, 0, page.Width, 460));
+        var second = page.Crop(new PixelRect(0, 300, page.Width, 460));
+        var bridge = page.Crop(new PixelRect(0, 150, page.Width, 460));
+        var session = new VerticalScrollStitcher.Session(compact: true);
+        session.AddFirstFrame(first, default);
+        Assert.IsNotNull(session.TryAppend(second, default).FailureReason);
+        Assert.AreEqual(1, session.Count);
+        Assert.IsTrue(session.TryAppend(bridge, default).Added);
+        Assert.IsTrue(session.TryAppend(second, default).Added);
+        var image = VerticalScrollStitcher.Compose(session.Snapshot(), default).Image;
+        CollectionAssert.AreEqual(page.Pixels, image.Pixels);
+    }
+
+    [TestMethod]
     [DataRow(61)]
     [DataRow(79)]
     [DataRow(103)]

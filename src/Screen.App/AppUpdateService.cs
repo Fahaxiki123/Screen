@@ -129,7 +129,8 @@ internal sealed class GitHubAppUpdateService : IAppUpdateService, IDisposable
         string? currentVersion = null,
         string? updatesRoot = null,
         Func<string?>? installedLocationProvider = null,
-        string? currentBaseDirectory = null)
+        string? currentBaseDirectory = null,
+        AppSettings? initialSettings = null)
     {
         _settingsStore = settingsStore;
         CurrentVersion = NormalizeDisplayVersion(currentVersion ?? ReadAssemblyVersion());
@@ -141,7 +142,7 @@ internal sealed class GitHubAppUpdateService : IAppUpdateService, IDisposable
         _installedLocationProvider = installedLocationProvider ?? ReadInstalledLocationFromRegistry;
         _currentBaseDirectory = NormalizeDirectoryPath(currentBaseDirectory ?? AppContext.BaseDirectory);
 
-        RefreshCachedPreferences();
+        RefreshCachedPreferences(initialSettings);
 
         if (messageHandler is not null)
         {
@@ -717,11 +718,11 @@ internal sealed class GitHubAppUpdateService : IAppUpdateService, IDisposable
         TryValidateTrustedDownloadUri(url, out var uri)
         && string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase);
 
-    private void RefreshCachedPreferences()
+    private void RefreshCachedPreferences(AppSettings? initialSettings = null)
     {
         try
         {
-            var settings = _settingsStore.Load();
+            var settings = initialSettings ?? _settingsStore.Load();
             _cachedAutoCheck = settings.AutoCheckForUpdates;
             _cachedLastCheckUtc = settings.LastUpdateCheckUtc;
             _cachedSkippedVersion = string.IsNullOrWhiteSpace(settings.SkippedUpdateVersion)

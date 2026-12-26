@@ -8,6 +8,108 @@ namespace Screen.App.Tests;
 public sealed class ScrollCaptureSequenceTests
 {
     [TestMethod]
+    public async Task SmallStepsKeepThePreviewAndOutputExactWhenTailFramesAreReplaced()
+    {
+        const int height = 300;
+        var source = Document(width: 155, height: 900);
+        int offset = 0;
+        var sequence = new ScrollCaptureSequence(_ => Task.FromResult(
+            source.Crop(new PixelRect(0, offset, source.Width, height))));
+        for (offset = 0; offset <= 600; offset += 6)
+        {
+            Assert.AreEqual(ScrollFrameOutcome.Added, (await sequence.CaptureAsync()).Outcome);
+            if (offset % 42 == 0 || offset == 600)
+            {
+                var preview = await sequence.UpdatePreviewAsync();
+                Assert.AreEqual(offset / 6 + 1, preview.FrameCount);
+                var expected = source.Crop(new PixelRect(0, 0, source.Width, height + offset));
+                CollectionAssert.AreEqual(expected.Pixels, preview.Image.ToPixelBuffer().Pixels);
+            }
+        }
+        var stitched = await sequence.ComposeAsync();
+        Assert.IsTrue(stitched.Seams.Count <= 6, "Do not retain 100 full-size near-identical viewports.");
+        Assert.AreEqual(600, stitched.Seams[^1].OutputY);
+        CollectionAssert.AreEqual(source.Pixels, stitched.Image.Pixels);
+    }
+
+    [TestMethod]
+    public async Task LostOverlapRetainsTheLastReferenceAndRecoversWithoutRepeatingRows()
+    {
+        const int height = 240;
+        var source = Document(height: 900);
+        int[] offsets = [0, 155, 620, 620, 258, 410, 575, 660];
+        var index = 0;
+        var sequence = new ScrollCaptureSequence(_ => Task.FromResult(
+            source.Crop(new PixelRect(0, offsets[index++], source.Width, height))));
+        await sequence.CaptureAsync();
+        await sequence.CaptureAsync();
+        var before = await sequence.UpdatePreviewAsync();
+        Assert.AreEqual(ScrollFrameOutcome.Rejected, (await sequence.CaptureAsync()).Outcome);
+        Assert.AreEqual(ScrollFrameOutcome.Rejected, (await sequence.CaptureAsync()).Outcome);
+        var retry = await sequence.UpdatePreviewAsync();
+        Assert.AreEqual(2, retry.FrameCount);
+        CollectionAssert.AreEqual(before.ReferenceImage().ToPixelBuffer().Pixels, retry.ReferenceImage().ToPixelBuffer().Pixels);
+        CollectionAssert.AreEqual(source.Crop(new PixelRect(0, 275, source.Width, 120)).Pixels,
+            retry.ReferenceImage().ToPixelBuffer().Pixels);
+        while (index < offsets.Length)
+            Assert.AreEqual(ScrollFrameOutcome.Added, (await sequence.CaptureAsync()).Outcome);
+        CollectionAssert.AreEqual(source.Pixels, (await sequence.ComposeAsync()).Image.Pixels);
+    }
+
+    [TestMethod]
+    public async Task FixedSidebarAppearsOnceInPreviewAndOutputAndNeverInTheRecoveryGuide()
+    {
+        const int viewport = 300, feedWidth = 185, width = 320;
+        var source = Document(width, 780);
+        int[] offsets = [0, 73, 110, 245, 320, 480];
+        for (var y = 0; y < source.Height; y++)
+            Array.Fill(source.Pixels, (byte)255, y * source.Stride + feedWidth * 4, (width - feedWidth) * 4);
+        for (var y = 18; y < viewport - 8; y += 21)
+        {
+            for (var x = feedWidth + 8; x < width - 8; x++)
+                Array.Fill(source.Pixels, (byte)30, y * source.Stride + x * 4, 3);
+        }
+        var index = 0;
+        var sequence = new ScrollCaptureSequence(_ =>
+        {
+            var frame = source.Crop(new PixelRect(0, offsets[index++], width, viewport));
+            for (var y = 0; y < viewport; y++)
+            {
+                var p = y * frame.Stride + feedWidth * 4;
+                Array.Copy(source.Pixels, p, frame.Pixels, p, (width - feedWidth) * 4);
+            }
+            return Task.FromResult(frame);
+        });
+        foreach (var offset in offsets)
+        {
+            Assert.AreEqual(ScrollFrameOutcome.Added, (await sequence.CaptureAsync()).Outcome);
+            var preview = await sequence.UpdatePreviewAsync();
+            if (offset > 0)
+            {
+                Assert.AreEqual(feedWidth / 2, preview.ScrollCenterX);
+                Assert.AreEqual(feedWidth, preview.ReferenceImage().PixelWidth);
+            }
+            var expected = source.Crop(new PixelRect(0, 0, width, viewport + offset));
+            CollectionAssert.AreEqual(expected.Pixels, preview.Image.ToPixelBuffer().Pixels);
+            CollectionAssert.AreEqual(expected.Pixels, (await sequence.ComposeAsync()).Image.Pixels);
+        }
+    }
+
+    [TestMethod]
+    public async Task FlushCanRecoverAfterAReadThatAlreadyFailed()
+    {
+        var source = Document();
+        int calls = 0;
+        var sequence = new ScrollCaptureSequence(_ => ++calls == 2
+            ? Task.FromException<PixelBuffer>(new InvalidOperationException("Transient read"))
+            : Task.FromResult(source), (_, _) => Task.CompletedTask);
+        await sequence.CaptureAsync();
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(sequence.CaptureAsync);
+        Assert.AreEqual(ScrollFrameOutcome.Unchanged, (await sequence.FlushAsync()).Outcome);
+        CollectionAssert.AreEqual(source.Pixels, (await sequence.ComposeAsync()).Image.Pixels);
+    }
+
+    [TestMethod]
     public async Task ContinuousManualMovementKeepsEveryIntermediateViewport()
     {
         var source = Document();

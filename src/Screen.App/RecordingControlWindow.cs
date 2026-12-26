@@ -129,7 +129,7 @@ internal sealed class RecordingControlWindow : Window
             Background = stopFill,
             BorderBrush = RecordingTheme.Brush("Brush.RubyBorder", "#57FF3B30"),
             BorderThickness = new Thickness(1),
-            ToolTip = "结束并打开预览"
+            ToolTip = "结束并打开预览 · Esc"
         };
         _stopButton.SetResourceReference(StyleProperty, "ToolbarIconButtonDarkStyle");
         _stopButton.Click += (_, _) => StopRequested?.Invoke(this, EventArgs.Empty);
@@ -182,12 +182,16 @@ internal sealed class RecordingControlWindow : Window
             EasingFunction = new SineEase { EasingMode = EasingMode.EaseOut }
         });
 
-    public void ShowSavingGif()
+    public void StopShortcutUnavailable() => _stopButton.ToolTip = "点击结束并打开预览 · Esc 不可用";
+
+    public void ShowSaving(RecordingExportFormat format)
     {
         SetPaused(true);
+        _pauseButton.IsEnabled = false;
         _pauseButton.Visibility = Visibility.Collapsed;
-        _stopButton.Content = "正在保存 GIF…";
-        _stopButton.Width = 88;
+        _stopButton.Content = format == RecordingExportFormat.Gif ? "正在保存 GIF…" : "正在保存 MP4…";
+        _stopButton.ToolTip = "已停止录制，保存后会自动打开预览";
+        _stopButton.Width = 108;
         _stopButton.IsEnabled = false;
     }
 

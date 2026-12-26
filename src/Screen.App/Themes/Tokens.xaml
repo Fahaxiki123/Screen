@@ -40,12 +40,12 @@
         <GradientStop Color="#FF007AFF" Offset="1" />
     </LinearGradientBrush>
     <LinearGradientBrush x:Key="Brush.ChromeGradient" StartPoint="0,0" EndPoint="0,1">
-        <GradientStop Color="#D9FFFFFF" Offset="0" />
-        <GradientStop Color="#C4F6F8FC" Offset="1" />
+        <GradientStop Color="#F7FFFFFF" Offset="0" />
+        <GradientStop Color="#F0F6F8FC" Offset="1" />
     </LinearGradientBrush>
     <LinearGradientBrush x:Key="Brush.AuroraCard" StartPoint="0,0" EndPoint="0,1">
-        <GradientStop Color="#EBFFFFFF" Offset="0" />
-        <GradientStop Color="#D9F8FAFD" Offset="1" />
+        <GradientStop Color="#FCFFFFFF" Offset="0" />
+        <GradientStop Color="#F9F8FAFD" Offset="1" />
     </LinearGradientBrush>
     <LinearGradientBrush x:Key="Brush.GlassRim" StartPoint="0,0" EndPoint="0,1">
         <GradientStop Color="#F5FFFFFF" Offset="0" />

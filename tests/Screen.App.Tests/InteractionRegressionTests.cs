@@ -33,6 +33,16 @@ public sealed class InteractionRegressionTests
     });
 
     [TestMethod]
+    public void RepeatedShortcutNeverOpensHiddenOrPendingSelection() => OnSta(() =>
+    {
+        Assert.IsFalse(WindowActivation.TryRaiseSelection(null));
+        var hidden = new Window { ShowActivated = false, ShowInTaskbar = false };
+        Assert.IsFalse(WindowActivation.TryRaiseSelection(hidden));
+        Assert.AreEqual(0, new WindowInteropHelper(hidden).Handle);
+        hidden.Close();
+    });
+
+    [TestMethod]
     public void ActivatingAnExistingTargetPreservesItsWindowPlacement()
     {
         var calls = new List<string>();
@@ -85,8 +95,8 @@ public sealed class InteractionRegressionTests
             {
                 var (key, modifiers) = chords[i];
                 int vk = KeyInterop.VirtualKeyFromKey(key);
-                // WM_HOTKEY packs the modifiers and VK. The priority hook posts its validated VK directly.
-                int payload = priority ? vk : (vk << 16) | (int)modifiers;
+                // Both routes identify the whole chord, including its modifiers.
+                int payload = (vk << 16) | (int)modifiers;
                 Assert.IsTrue(NativeMethods.PostMessageW(source.Handle, priority ? 0x8001u : NativeMethods.WmHotKey, ids[i], payload));
             }
             var drained = source.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
@@ -94,6 +104,28 @@ public sealed class InteractionRegressionTests
             CollectionAssert.AreEqual(chords, received);
             CollectionAssert.AreEqual(editing ? Array.Empty<string>() : new[] { "capture", "recover", "record" }, actions);
         }
+    });
+
+    [TestMethod]
+    public void PriorityInputSurvivesResumeAndRejectsStaleShortcutMessages() => OnSta(() =>
+    {
+        using var window = new HotKeyWindow();
+        Assert.IsTrue(window.TrySetPriority(true));
+        Assert.IsTrue(window.RegisterCaptureHotKey("F13"));
+        Assert.IsTrue(window.RefreshHookIfNeeded());
+        var source = (HwndSource)typeof(HotKeyWindow).GetField("_source", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!;
+        int count = 0;
+        window.CaptureRequested += (_, _) => count++;
+        var vk = KeyInterop.VirtualKeyFromKey(Key.F13) << 16;
+        Assert.IsTrue(window.RegisterCaptureHotKey("Ctrl+F13"));
+        Assert.IsTrue(NativeMethods.PostMessageW(source.Handle, HotKeyWindow.WmPriorityHotKey, 0x5343, vk));
+        Assert.IsTrue(NativeMethods.PostMessageW(source.Handle, HotKeyWindow.WmPriorityHotKey, 0x5343, vk | (int)ModifierKeys.Control));
+        var drained = source.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+        Assert.AreEqual(DispatcherOperationStatus.Completed, drained.Wait(TimeSpan.FromSeconds(2)));
+        Assert.AreEqual(1, count);
+        Assert.IsTrue(window.TrySetPriority(false));
+        Assert.IsTrue(window.TrySetPriority(true));
+        Assert.IsTrue(window.RefreshHookIfNeeded());
     });
 
     [TestMethod]

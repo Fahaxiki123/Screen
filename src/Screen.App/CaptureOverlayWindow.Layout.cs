@@ -218,11 +218,7 @@ internal sealed partial class CaptureOverlayWindow
         return bounds;
     }
 
-    /// <summary>
-    /// Recording mode replaces every annotation panel with the setup card:
-    /// centered inside the committed region, falling back below/above it when
-    /// the region is too small to host the card.
-    /// </summary>
+    /// <summary>Keep recording controls outside the selected pixels whenever space allows.</summary>
     private void PositionRecordingPanel()
     {
         if (_recordingPanel is null)
@@ -251,26 +247,26 @@ internal sealed partial class CaptureOverlayWindow
             selection.Width * scaleX,
             selection.Height * scaleY);
 
-        double left;
-        double top;
-        if (selectionDip.Width >= panelWidth + 24 && selectionDip.Height >= panelHeight + 24)
-        {
-            // Feishu placement: inside the region, dead center.
-            left = selectionDip.Left + (selectionDip.Width - panelWidth) / 2;
-            top = selectionDip.Top + (selectionDip.Height - panelHeight) / 2;
-        }
-        else if (selectionDip.Bottom + 12 + panelHeight <= ActualHeight - 8)
-        {
-            left = selectionDip.Left + (selectionDip.Width - panelWidth) / 2;
-            top = selectionDip.Bottom + 12;
-        }
-        else
-        {
-            left = selectionDip.Left + (selectionDip.Width - panelWidth) / 2;
-            top = Math.Max(8, selectionDip.Top - panelHeight - 12);
-        }
-        Canvas.SetLeft(_recordingPanel, Math.Clamp(left, 8, Math.Max(8, ActualWidth - panelWidth - 8)));
-        Canvas.SetTop(_recordingPanel, Math.Clamp(top, 8, Math.Max(8, ActualHeight - panelHeight - 8)));
+        var anchor = PlaceRecordingPanel(selectionDip, new Size(ActualWidth, ActualHeight), new Size(panelWidth, panelHeight));
+        Canvas.SetLeft(_recordingPanel, anchor.X);
+        Canvas.SetTop(_recordingPanel, anchor.Y);
+    }
+
+    internal static Point PlaceRecordingPanel(Rect selection, Size viewport, Size panel)
+    {
+        var center = Math.Clamp(selection.Left + (selection.Width - panel.Width) / 2, 8,
+            Math.Max(8, viewport.Width - panel.Width - 8));
+        if (selection.Bottom + panel.Height + 20 <= viewport.Height)
+            return new Point(center, selection.Bottom + 12);
+        if (selection.Top >= panel.Height + 20)
+            return new Point(center, selection.Top - panel.Height - 12);
+
+        var side = PlaceToolbarGroup(selection, viewport, panel);
+        var overlap = Rect.Intersect(selection, new Rect(side, panel));
+        if (overlap.IsEmpty || overlap.Width == 0 || overlap.Height == 0)
+            return side;
+        // For a full-screen selection keep the centre available for inspection.
+        return new Point(center, Math.Max(0, viewport.Height - panel.Height - 8));
     }
 
     private void PositionCallout(FrameworkElement card, Rect selectionDip, bool preferAbove = false)
@@ -297,6 +293,8 @@ internal sealed partial class CaptureOverlayWindow
             new Point(selectionDip.Left - card.Width - 12, selectionDip.Top + (selectionDip.Height - cardHeight) / 2),
             new Point(centerX, selectionDip.Top - cardHeight - 12),
             new Point(centerX, selectionDip.Bottom + 12),
+            new Point(centerX, toolbar.Bottom + 8),
+            new Point(centerX, toolbar.Top - cardHeight - 8),
             new Point(toolbar.Right + 8, toolbar.Top),
             new Point(toolbar.Left - card.Width - 8, toolbar.Top)
         };

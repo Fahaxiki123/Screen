@@ -13,7 +13,17 @@ internal enum ScrollFrameOutcome
 
 internal sealed record ScrollFrameCapture(ScrollFrameOutcome Outcome, string? FailureReason = null);
 
-internal sealed record ScrollPreviewFrame(BitmapSource Image, int Width, int Height, int FrameCount);
+internal sealed record ScrollPreviewFrame(
+    BitmapSource Image, int Width, int Height, int FrameCount, int ScrollCenterX, PixelRect ReferenceBounds)
+{
+    public BitmapSource ReferenceImage()
+    {
+        var r = ReferenceBounds;
+        var crop = new CroppedBitmap(Image, new System.Windows.Int32Rect(r.X, r.Y, r.Width, r.Height));
+        crop.Freeze();
+        return crop;
+    }
+}
 
 /// <summary>
 /// Keeps acquisition independent of the increasingly expensive full preview.
@@ -24,10 +34,11 @@ internal sealed class ScrollCaptureSequence
     private readonly Func<CancellationToken, Task<PixelBuffer>> _capture;
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
     private readonly CancellationTokenSource _cancellation = new();
-    private readonly VerticalScrollStitcher.Session _stitch = new();
+    private readonly VerticalScrollStitcher.Session _stitch = new(compact: true);
     private readonly ScrollPreviewBuilder _preview = new();
     private Task<ScrollFrameCapture>? _pendingCapture;
     private PixelBuffer? _lastObserved;
+    private string? _lastRejection;
     private int _stableObservations;
 
     public ScrollCaptureSequence(
@@ -52,6 +63,13 @@ internal sealed class ScrollCaptureSequence
         token.ThrowIfCancellationRequested();
         var crop = await _capture(token);
         token.ThrowIfCancellationRequested();
+        if (ReferenceEquals(_lastObserved, crop))
+        {
+            _stableObservations = Math.Min(2, _stableObservations + 1);
+            return _lastRejection is null
+                ? new ScrollFrameCapture(ScrollFrameOutcome.Unchanged)
+                : new ScrollFrameCapture(ScrollFrameOutcome.Rejected, _lastRejection);
+        }
         // Full-viewport comparisons and seam matching run off the UI thread;
         // CaptureAsync keeps a single capture in flight, so the stitcher
         // session still has exactly one writer.
@@ -62,15 +80,21 @@ internal sealed class ScrollCaptureSequence
             // last viewport admitted by the stitcher. A settled hover/repaint
             // can remain different from that viewport indefinitely.
             var stableNow = lastObserved is not null && AreNearlyEqual(lastObserved, crop);
-            if (_stitch.LastFrame is { } previous && AreNearlyEqual(previous, crop))
+            if (_stitch.LastFrame is { } previous &&
+                (ReferenceEquals(lastObserved, previous) ? stableNow : AreNearlyEqual(previous, crop)))
             {
                 return (stableNow, false, (string?)null);
+            }
+            if (stableNow && _lastRejection is not null && lastObserved!.Pixels.AsSpan().SequenceEqual(crop.Pixels))
+            {
+                return (true, false, _lastRejection);
             }
             var (addedFrame, failureReason) = _stitch.TryAppend(crop, token);
             return (stableNow, addedFrame, failureReason);
         }, token);
         _stableObservations = stable ? Math.Min(2, _stableObservations + 1) : 0;
         _lastObserved = crop;
+        _lastRejection = failure;
         return failure is not null
             ? new ScrollFrameCapture(ScrollFrameOutcome.Rejected, failure)
             : new ScrollFrameCapture(added ? ScrollFrameOutcome.Added : ScrollFrameOutcome.Unchanged);
@@ -83,7 +107,7 @@ internal sealed class ScrollCaptureSequence
     /// </summary>
     public async Task<ScrollFrameCapture> FlushAsync()
     {
-        if (_pendingCapture is not null)
+        if (_pendingCapture is { IsCompleted: false })
         {
             await _pendingCapture;
         }
@@ -108,8 +132,12 @@ internal sealed class ScrollCaptureSequence
     {
         var layout = _stitch.Snapshot();
         var token = _cancellation.Token;
-        return Task.Run(() => new ScrollPreviewFrame(
-            _preview.Update(layout, token).ToBitmapSource(), layout.Width, layout.Height, layout.Frames.Length), token);
+        return Task.Run(() =>
+        {
+            var overview = _preview.Update(layout, token).ToBitmapSource();
+            return new ScrollPreviewFrame(overview, layout.Width, layout.Height, layout.AcceptedCount,
+                _preview.ScrollCenter(layout.Width), _preview.ReferenceBounds(layout));
+        }, token);
     }
 
     public Task<StitchResult> ComposeAsync()
@@ -123,6 +151,10 @@ internal sealed class ScrollCaptureSequence
 
     internal static bool AreNearlyEqual(PixelBuffer first, PixelBuffer second)
     {
+        if (ReferenceEquals(first, second))
+        {
+            return true;
+        }
         if (first.Width != second.Width || first.Height != second.Height)
         {
             return false;

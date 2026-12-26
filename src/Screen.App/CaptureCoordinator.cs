@@ -20,6 +20,7 @@ internal sealed class CaptureCoordinator(
     private int _capturing;
     private int _overlayWarmed;
     private Action? _closeWarmup;
+    private CaptureOverlayWindow? _activeOverlay;
 
     /// <summary>True while the screenshot selection overlay is open.</summary>
     public bool IsCapturing => Volatile.Read(ref _capturing) != 0;
@@ -157,6 +158,11 @@ internal sealed class CaptureCoordinator(
     {
         if (Interlocked.Exchange(ref _capturing, 1) != 0)
         {
+            if (WindowActivation.TryRaiseSelection(_activeOverlay))
+            {
+                SimpleLogger.LogInfo($"Requested activation of existing capture overlay ({trigger}).");
+                return;
+            }
             SimpleLogger.LogInfo($"Ignored capture request ({trigger}): capture already in progress.");
             return;
         }
@@ -179,9 +185,16 @@ internal sealed class CaptureCoordinator(
                 credentialService,
                 settingsStore);
             var buildMs = timer.Elapsed.TotalMilliseconds - captureMs;
-            overlay.Closed += (_, _) => Interlocked.Exchange(ref _capturing, 0);
-            overlay.Show();
-            overlay.Activate();
+            _activeOverlay = overlay;
+            overlay.Closed += (_, _) =>
+            {
+                if (_activeOverlay == overlay)
+                {
+                    _activeOverlay = null;
+                    Interlocked.Exchange(ref _capturing, 0);
+                }
+            };
+            WindowActivation.ShowTopmost(overlay);
             var totalMs = timer.Elapsed.TotalMilliseconds;
             var showMs = totalMs - captureMs - buildMs;
             Debug.WriteLine($"Screen capture overlay ready in {totalMs:F1} ms");
@@ -191,6 +204,7 @@ internal sealed class CaptureCoordinator(
         }
         catch (Exception exception)
         {
+            _activeOverlay = null;
             Interlocked.Exchange(ref _capturing, 0);
             SimpleLogger.LogError($"Screen capture failed (trigger: {trigger})", exception);
             MessageBox.Show(

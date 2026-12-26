@@ -58,6 +58,43 @@ public sealed class InPlaceTranslationRendererTests
     });
 
     [TestMethod]
+    public void BackgroundRenderingOnAnOffsetSelectionMatchesRenderingTheCrop() => OnSta(() =>
+    {
+        var frame = Solid(270, 160, 16);
+        var selection = new PixelRect(120, 60, 135, 81);
+        for (var y = selection.Y; y < selection.Bottom; y++)
+            for (var x = selection.X; x < selection.Right; x++)
+                SetGray(frame, x, y, 228);
+        TranslatedRegion[] regions =
+        [
+            new(new TranslationRegion("Edge", new PixelRect(-10, 10, 120, 40), 24), "边缘翻译")
+        ];
+        var expected = InPlaceTranslationRenderer.Render(frame.Crop(selection), regions);
+        var result = InPlaceTranslationRenderer.RenderAsync(frame, selection, regions, CancellationToken.None)
+            .GetAwaiter().GetResult();
+        CollectionAssert.AreEqual(expected.Pixels, result.Pixels);
+    });
+
+    [TestMethod]
+    public async Task ImageWorkerUsesSeparateStaAndDiscardsCancelledResultsAsync()
+    {
+        var caller = Environment.CurrentManagedThreadId;
+        using var cancellation = new CancellationTokenSource();
+        var work = WpfImageWorker.RenderAsync(() =>
+        {
+            Assert.AreNotEqual(caller, Environment.CurrentManagedThreadId);
+            Assert.AreEqual(ApartmentState.STA, Thread.CurrentThread.GetApartmentState());
+            cancellation.Cancel();
+            return Solid(10, 10, 255);
+        }, cancellation.Token);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => work);
+        Assert.IsTrue(work.IsCanceled);
+        var skipped = WpfImageWorker.RenderAsync(
+            () => throw new InvalidOperationException("A cancelled render must not start."), cancellation.Token);
+        Assert.IsTrue(skipped.IsCanceled);
+    }
+
+    [TestMethod]
     public void RegionAtImageEdgeIsClippedAndOtherPixelsAreExact() => OnSta(() =>
     {
         var source = Solid(120, 80, 240);

@@ -214,8 +214,11 @@ public enum RecordingQuality
     High
 }
 
+public enum RecordingExportFormat { Mp4, Gif }
+
 public sealed record RecordingProfile
 {
+    public RecordingExportFormat Format { get; init; } = RecordingExportFormat.Mp4;
     public int FrameRate { get; init; } = 30;
     public RecordingQuality Quality { get; init; } = RecordingQuality.Standard;
     public bool RecordSystemAudio { get; init; } = true;

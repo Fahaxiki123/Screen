@@ -12,7 +12,23 @@ internal sealed class ScrollPreviewBuilder
     private SourceRow[] _sourceRows = [];
     private int[] _frameForRow = [];
     private int _frameCount;
+    private int _tailStart;
+    private ScrollSidebars.Insets _sidebars;
     private int _factor;
+
+    internal int ScrollCenter(int width) => _sidebars.Left + (width - _sidebars.Left - _sidebars.Right) / 2;
+
+    internal PixelRect ReferenceBounds(VerticalScrollStitcher.Layout layout)
+    {
+        // On a mismatch enlarge the last half-screen of actual scrolling content.
+        // Exclude pinned panes and the footer, which cannot identify a scroll position.
+        var left = _sidebars.Left / _factor;
+        var right = DivideRoundUp(layout.Width - _sidebars.Right, _factor);
+        var bottom = layout.Height - layout.LastFooter;
+        var start = Math.Max(layout.Origins[^1] + layout.ContentTop(layout.Frames.Length - 1),
+            bottom - layout.FrameHeight / 2);
+        return new PixelRect(left, start / _factor, right - left, DivideRoundUp(bottom, _factor) - start / _factor);
+    }
 
     // The returned pixels belong to this builder. The caller copies them into
     // a frozen bitmap before starting another update.
@@ -24,20 +40,13 @@ internal sealed class ScrollPreviewBuilder
         var width = DivideRoundUp(fullWidth, factor);
         var height = DivideRoundUp(fullHeight, factor);
         var stride = width * 4;
+        var sidebars = ScrollSidebars.Detect(layout, token);
         var firstDirtyRow = 0;
-        if (_factor == factor && _frameCount > 0)
+        if (_factor == factor && _sidebars == sidebars && _frameCount > 0 && _frameCount <= layout.Frames.Length)
         {
-            firstDirtyRow = height;
-            if (_frameCount < layout.Frames.Length)
-            {
-                var oldTail = _frameCount - 1;
-                var firstDirtySourceRow = layout.Origins[oldTail] + layout.ContentBottom(oldTail);
-                for (var index = _frameCount; index < layout.Frames.Length; index++)
-                {
-                    firstDirtySourceRow = Math.Min(firstDirtySourceRow, layout.Origins[index] + layout.ContentTop(index));
-                }
-                firstDirtyRow = firstDirtySourceRow / factor;
-            }
+            // The newest anchor can be replaced several times between previews.
+            // Repaint from the earlier of the old and new cuts, even at the same frame count.
+            firstDirtyRow = Math.Min(_tailStart, layout.OutputStart(_frameCount - 1)) / factor;
         }
 
         var required = stride * height;
@@ -87,9 +96,13 @@ internal sealed class ScrollPreviewBuilder
             }
         }
 
+        var preview = new PixelBuffer(_pixels, width, height, stride);
+        ScrollSidebars.Apply(layout, preview, sidebars, token, factor);
+        _sidebars = sidebars;
         _frameCount = layout.Frames.Length;
+        _tailStart = layout.OutputStart(_frameCount - 1);
         _factor = factor;
-        return new PixelBuffer(_pixels, width, height, stride);
+        return preview;
     }
 
     private void UpdateRowCoverage(VerticalScrollStitcher.Layout layout, int firstDirty)
@@ -99,12 +112,11 @@ internal sealed class ScrollPreviewBuilder
             Array.Resize(ref _frameForRow, Math.Max(layout.Height, _frameForRow.Length * 2));
         }
         _frameForRow.AsSpan(firstDirty, layout.Height - firstDirty).Fill(-1);
-        // Paint the dirty ranges in capture order, just like final composition.
-        // Header changes can make adjacent ranges overlap in either order.
+        // Use the same interior cuts as full resolution output.
         for (var index = 0; index < layout.Frames.Length; index++)
         {
-            var start = Math.Max(firstDirty, layout.Origins[index] + layout.ContentTop(index));
-            var end = layout.Origins[index] + layout.ContentBottom(index);
+            var start = Math.Max(firstDirty, layout.OutputStart(index));
+            var end = layout.OutputEnd(index);
             if (start < end)
             {
                 _frameForRow.AsSpan(start, end - start).Fill(index);

@@ -156,31 +156,58 @@ internal sealed partial class CaptureSurface
 
     internal PixelBuffer RenderOriginalSelection() => _sourceBuffer.Crop(Selection);
 
-    public PixelBuffer RenderSelection()
+    public PixelBuffer RenderSelection() =>
+        RenderSelectionCore(_sourceBuffer, _translatedSelection, Selection, _annotations);
+
+    internal Task<PixelBuffer> RenderSelectionAsync(CancellationToken token)
     {
-        if (Selection.IsEmpty)
+        // Snapshot on the dispatcher before yielding. Edits replace annotation records,
+        // so the worker cannot accidentally recognize a later, unmasked selection.
+        VerifyAccess();
+        var source = _sourceBuffer;
+        var translated = _translatedSelection;
+        var selection = Selection;
+        var annotations = _annotations.ToArray();
+        PixelBuffer Render() => RenderSelectionCore(source, translated, selection, annotations, token);
+        return annotations.Length == 0
+            ? Task.Run(Render, token)
+            : WpfImageWorker.RenderAsync(Render, token);
+    }
+
+    private static PixelBuffer RenderSelectionCore(
+        PixelBuffer source, PixelBuffer? translated, PixelRect selection,
+        IReadOnlyList<AnnotationItem> annotations, CancellationToken token = default)
+    {
+        if (selection.IsEmpty)
         {
             throw new InvalidOperationException("请先选择截图区域。");
         }
 
-        var baseImage = _translatedSelection is { } translated
+        var baseImage = translated is not null
             ? translated with { Pixels = (byte[])translated.Pixels.Clone() }
-            : RenderOriginalSelection();
-        foreach (var item in _annotations.Where(item => item.Kind == AnnotationKind.Mosaic))
+            : source.Crop(selection);
+        // A plain crop already has the correct pixel format. Avoid a full-size
+        // BitmapSource, RenderTargetBitmap and readback on every OCR invocation.
+        if (annotations.Count == 0)
         {
-            ApplyMosaic(baseImage, OffsetItem(item, -Selection.X, -Selection.Y));
+            return baseImage;
         }
-
+        foreach (var item in annotations.Where(item => item.Kind == AnnotationKind.Mosaic))
+        {
+            token.ThrowIfCancellationRequested();
+            ApplyMosaic(baseImage, OffsetItem(item, -selection.X, -selection.Y));
+        }
+        token.ThrowIfCancellationRequested();
         var visual = new DrawingVisual();
         using (var dc = visual.RenderOpen())
         {
-            dc.DrawImage(baseImage.ToBitmapSource(), new Rect(0, 0, Selection.Width, Selection.Height));
+            dc.DrawImage(baseImage.ToBitmapSource(), new Rect(0, 0, selection.Width, selection.Height));
             DrawAnnotations(
                 dc,
-                _annotations.Where(item => item.Kind != AnnotationKind.Mosaic),
-                new Vector(-Selection.X, -Selection.Y));
+                annotations.Where(item => item.Kind != AnnotationKind.Mosaic),
+                new Vector(-selection.X, -selection.Y));
         }
-        var bitmap = new RenderTargetBitmap(Selection.Width, Selection.Height, 96, 96, PixelFormats.Pbgra32);
+        var bitmap = new RenderTargetBitmap(selection.Width, selection.Height, 96, 96, PixelFormats.Pbgra32);
         bitmap.Render(visual);
         bitmap.Freeze();
         return bitmap.ToPixelBuffer();
@@ -191,7 +218,19 @@ internal sealed partial class CaptureSurface
     /// different, full-resolution base image. Used by the long-screenshot editor,
     /// which edits a downscaled working copy but exports at the original size.
     /// </summary>
-    internal PixelBuffer RenderSelection(PixelBuffer baseImage, PixelRect selectionInBaseImage, double coordinateScale)
+    internal PixelBuffer RenderSelection(PixelBuffer baseImage, PixelRect selectionInBaseImage, double coordinateScale) =>
+        RenderLongSelection(baseImage, selectionInBaseImage, coordinateScale, _annotations);
+
+    internal Task<PixelBuffer> RenderLongSelectionAsync(PixelBuffer baseImage, PixelRect selection, double scale)
+    {
+        VerifyAccess();
+        var annotations = _annotations.ToArray();
+        PixelBuffer Render() => RenderLongSelection(baseImage, selection, scale, annotations);
+        return annotations.Length == 0 ? Task.Run(Render) : WpfImageWorker.RenderAsync(Render, CancellationToken.None);
+    }
+
+    private static PixelBuffer RenderLongSelection(PixelBuffer baseImage, PixelRect selectionInBaseImage,
+        double coordinateScale, IReadOnlyList<AnnotationItem> annotations)
     {
         selectionInBaseImage = selectionInBaseImage.Intersect(new PixelRect(0, 0, baseImage.Width, baseImage.Height));
         if (selectionInBaseImage.IsEmpty)
@@ -200,32 +239,41 @@ internal sealed partial class CaptureSurface
         }
 
         var baseCropped = baseImage.Crop(selectionInBaseImage);
-        foreach (var item in _annotations.Where(item => item.Kind == AnnotationKind.Mosaic))
+        foreach (var item in annotations.Where(item => item.Kind == AnnotationKind.Mosaic))
         {
             ApplyMosaic(
                 baseCropped,
                 OffsetItem(ScaleItem(item, coordinateScale), -selectionInBaseImage.X, -selectionInBaseImage.Y));
         }
 
-        var visual = new DrawingVisual();
-        using (var dc = visual.RenderOpen())
+        var vectors = annotations.Where(item => item.Kind != AnnotationKind.Mosaic)
+            .Select(item => ScaleItem(item, coordinateScale)).ToArray();
+        if (vectors.Length == 0)
+            return baseCropped;
+
+        // The source can be much taller than a WPF rendering surface. Keep the
+        // original-pixel export and rasterize in bounded tiles after masking, so
+        // mosaic blocks and blur samples stay continuous across tile edges.
+        const int tileSize = 2048;
+        for (var y = 0; y < baseCropped.Height; y += tileSize)
         {
-            dc.DrawImage(baseCropped.ToBitmapSource(), new Rect(0, 0, selectionInBaseImage.Width, selectionInBaseImage.Height));
-            DrawAnnotations(
-                dc,
-                _annotations.Where(item => item.Kind != AnnotationKind.Mosaic)
-                    .Select(item => ScaleItem(item, coordinateScale)),
-                new Vector(-selectionInBaseImage.X, -selectionInBaseImage.Y));
+            for (var x = 0; x < baseCropped.Width; x += tileSize)
+            {
+                var width = Math.Min(tileSize, baseCropped.Width - x);
+                var height = Math.Min(tileSize, baseCropped.Height - y);
+                var tile = baseCropped.Crop(new PixelRect(x, y, width, height));
+                var visual = new DrawingVisual();
+                using (var dc = visual.RenderOpen())
+                {
+                    dc.DrawImage(tile.ToBitmapSource(), new Rect(0, 0, width, height));
+                    DrawAnnotations(dc, vectors, new Vector(-selectionInBaseImage.X - x, -selectionInBaseImage.Y - y));
+                }
+                var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+                bitmap.Render(visual);
+                bitmap.CopyPixels(Int32Rect.Empty, baseCropped.Pixels, baseCropped.Stride, y * baseCropped.Stride + x * 4);
+            }
         }
-        var bitmap = new RenderTargetBitmap(
-            selectionInBaseImage.Width,
-            selectionInBaseImage.Height,
-            96,
-            96,
-            PixelFormats.Pbgra32);
-        bitmap.Render(visual);
-        bitmap.Freeze();
-        return bitmap.ToPixelBuffer();
+        return baseCropped;
     }
 
     internal static AnnotationItem ScaleItem(AnnotationItem item, double scale) => item with

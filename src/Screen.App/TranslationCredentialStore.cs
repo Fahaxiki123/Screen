@@ -25,6 +25,9 @@ internal static class TranslationCredentialStore
         ReadSavedKey(store, TranslationProfile.ApiKeyCredentialName, profile.BaseAddress, profile.CredentialName),
         ReadSavedKey(store, TranslationProfile.RacingApiKeyCredentialName, profile.RacingBaseAddress, profile.RacingCredentialName));
 
+    public static TranslationCredentials ReadForRequest(TranslationProfile profile, ICredentialStore store) =>
+        profile.Provider == TranslationProviderKind.OpenAiCompatible ? ReadSaved(profile, store) : new();
+
     public static void BindLegacyKeys(ICredentialStore store, TranslationProfile savedProfile)
     {
         lock (Gate)

@@ -168,10 +168,20 @@ public sealed class SettingsNavGroupTests
                 // 同分组内切换：通用 -> 快捷键
                 shortcutsBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 PumpDispatcher(window, 180);
+                var model = (SettingsViewModel)window.DataContext;
+                model.RecordHotKey = "Ctrl+F23";
+                var shortcut = FindVisualChildren<Button>(window).Single(b =>
+                    System.Windows.Automation.AutomationProperties.GetName(b) == "录屏快捷键");
+                Assert.IsTrue(FindVisualChildren<TextBlock>((DependencyObject)shortcut.Content).Any(t => t.Text == "F23"));
 
                 // 跨分组切换：快捷键 -> 录屏
                 recordingBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 PumpDispatcher(window, 220);
+                var recordPageKey = FindVisualChildren<Button>(window).Single(b =>
+                    System.Windows.Automation.AutomationProperties.GetName(b) == "录屏快捷键");
+                Assert.IsTrue(FindVisualChildren<TextBlock>((DependencyObject)recordPageKey.Content).Any(t => t.Text == "F23"));
+                model.RecordHotKey = "Alt+F22";
+                Assert.IsTrue(FindVisualChildren<TextBlock>((DependencyObject)shortcut.Content).Any(t => t.Text == "F22"));
 
                 if (!string.IsNullOrWhiteSpace(snapshotDir))
                 {

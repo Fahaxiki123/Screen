@@ -58,7 +58,7 @@ public partial class SettingsWindow
     }
 
     private static readonly SolidColorBrush RowTitleBrush = FrozenBrush(0xFF, 0x11, 0x18, 0x27);
-    private static readonly SolidColorBrush RowDescriptionBrush = FrozenBrush(0xFF, 0x8A, 0x94, 0xA6);
+    private static readonly SolidColorBrush RowDescriptionBrush = FrozenBrush(0xFF, 0x60, 0x6D, 0x82);
     private static readonly SolidColorBrush IconPlateBrush = FrozenBrush(0xFF, 0xF2, 0xF5, 0xFA);
     private static readonly SolidColorBrush DividerBrush = FrozenBrush(0x0E, 0x0F, 0x17, 0x2A);
     private static readonly SolidColorBrush CardOutlineBrush = FrozenBrush(0x13, 0x0F, 0x17, 0x2A);

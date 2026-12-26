@@ -63,6 +63,19 @@ public sealed class OcrAndExtractionRegressionTests
     }
 
     [TestMethod]
+    public async Task CancellationDuringImagePreparationNeverSubmitsStalePixelsAsync()
+    {
+        var ocr = new ThrowingOcrEngine(new InvalidOperationException("This selection was invalidated."));
+        using var cancellation = new CancellationTokenSource();
+        var ready = new TaskCompletionSource<PixelBuffer>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var request = OcrCard.RecognizeSelectionAsync(ocr, _ => ready.Task, OcrRecognitionPurpose.Translation, cancellation.Token);
+        cancellation.Cancel();
+        ready.SetResult(new PixelBuffer(new byte[4], 1, 1, 4));
+        await Assert.ThrowsAsync<OperationCanceledException>(() => request);
+        Assert.AreEqual(0, ocr.Calls);
+    }
+
+    [TestMethod]
     public async Task UnexpectedLocalOcrExceptionDoesNotDiscardCloudOcrSuccessAsync()
     {
         var tempRoot = Path.Combine(Path.GetTempPath(), "Screen.Ocr.Tests", Guid.NewGuid().ToString("N"));

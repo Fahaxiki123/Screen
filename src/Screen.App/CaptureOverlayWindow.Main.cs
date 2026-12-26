@@ -17,8 +17,6 @@ internal enum CaptureEntryMode
     Recording
 }
 
-internal enum RecordingExportFormat { Mp4, Gif }
-
 /// <summary>Region + options confirmed on the recording setup panel.</summary>
 internal sealed record RecordingSelection(
     PixelRect Region,
@@ -57,11 +55,7 @@ internal sealed partial class CaptureOverlayWindow : Window
     private bool _recordingMode;
     private readonly bool _warmUp;
     private SquircleGlassBorder? _recordingPanel;
-    private RecordingExportFormat _recordingFormat;
-    private bool _showCursorChoice = true;
-    private bool _showClickEffectsChoice;
-    private bool _recordSystemAudioChoice;
-    private bool _recordMicrophoneChoice;
+    private RecordingPanelSettings? _recordingSettings;
     private CaptureEntryMode _entryMode = CaptureEntryMode.Screenshot;
     private CancellationTokenSource? _translationOperation;
     private ScrollCaptureController? _scrollCapture;
@@ -126,7 +120,7 @@ internal sealed partial class CaptureOverlayWindow : Window
         Content = _root;
         _surface = new CaptureSurface(
             frame,
-            windowSnapService.GetWindows(frame.ScreenBounds),
+            warmUp ? [] : windowSnapService.GetWindows(frame.ScreenBounds),
             windowSnapService);
         _surface.SelectionChanged += (_, _) => OnCaptureSelectionChanged();
         _surface.AnnotationContentChanged += (_, _) => OnCaptureAnnotationsChanged();
@@ -153,7 +147,7 @@ internal sealed partial class CaptureOverlayWindow : Window
         Panel.SetZIndex(_toolbar, 20);
         Panel.SetZIndex(_stylePanel, 21);
 
-        _ocrCard = new OcrCard(ocrEngine, _surface.RenderSelection, TryExtractDirectTextAsync, () => _textCache.Revision)
+        _ocrCard = new OcrCard(ocrEngine, _surface.RenderSelectionAsync, TryExtractDirectTextAsync, () => _textCache.Revision)
         {
             Visibility = Visibility.Collapsed
         };
@@ -164,6 +158,9 @@ internal sealed partial class CaptureOverlayWindow : Window
         _ocrCard.TranslateRequested += async (_, request) => await TranslateFromOcrCardAsync(request);
         _root.Children.Add(_ocrCard);
         _translationCard = new TranslationCard { Visibility = Visibility.Collapsed };
+        _translationCard.SourceEditCommitted += (revision, text) =>
+            _textCache.TryStoreCardSource(revision, text, OcrQualityEvaluator.DetectLanguage(text), "已编辑文本",
+                cloudSatisfied: false, isEdited: true);
         _translationCard.RetranslateRequested += async (_, _) => await RetranslateCurrentCardAsync();
         _translationCard.TargetLanguageChanged += async (_, language) =>
         {
@@ -216,6 +213,7 @@ internal sealed partial class CaptureOverlayWindow : Window
             PositionFloatingPanels();
         };
         PreviewKeyDown += OnPreviewKeyDown;
+        PreviewMouseDown += (_, _) => _keyboardNavigation = false;
         Closed += (_, _) =>
         {
             _captureClosed = true;

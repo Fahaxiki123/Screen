@@ -9,6 +9,7 @@ using System.Windows.Media;
 using System.Windows.Shell;
 using System.Windows.Threading;
 using Lucide.NET;
+using Screen.Core;
 
 namespace Screen.App;
 
@@ -60,6 +61,7 @@ internal sealed partial class RecordingPreviewWindow : Window
     private double _speed = 1.0;
 
     private readonly RecordingExportCache _exportCache = new();
+    private readonly RecordingPreviewActions _actions = new();
     private bool _closed;
 
     public RecordingPreviewWindow(string filePath, RecordingExportFormat format = RecordingExportFormat.Mp4, string? savedPath = null)
@@ -229,6 +231,8 @@ internal sealed partial class RecordingPreviewWindow : Window
         rightButtons.Children.Add(separator);
         var downloadButton = MakeTextButton(format == RecordingExportFormat.Gif ? "导出 GIF" : "导出 MP4", SaveAs, primary: false);
         var copyButton = MakeTextButton("复制", CopyToClipboard, primary: true);
+        downloadButton.ToolTip = "另存为 MP4 或 GIF · Ctrl+S";
+        copyButton.ToolTip = "复制录屏文件 · Ctrl+C";
         copyButton.Margin = new Thickness(6, 0, 0, 0);
         rightButtons.Children.Add(downloadButton);
         rightButtons.Children.Add(copyButton);
@@ -282,6 +286,8 @@ internal sealed partial class RecordingPreviewWindow : Window
         DesktopWindowChrome.SetEditorContent(this, root, RecordingTheme.Brush("Brush.Border", "#210F172A"));
         _statusReset.Tick += (_, _) =>
         {
+            if (_actions.IsBusy)
+                return;
             _statusReset.Stop();
             _statusText.Text = string.Empty;
         };
@@ -314,7 +320,16 @@ internal sealed partial class RecordingPreviewWindow : Window
 
         PreviewKeyDown += (_, e) =>
         {
-            if (e.Key == Key.Escape)
+            var action = RecordingPreviewActions.Shortcut(e.Key, Keyboard.Modifiers, e.IsRepeat,
+                Keyboard.FocusedElement as DependencyObject ?? e.OriginalSource as DependencyObject);
+            if (action != RecordingPreviewAction.None && IsActive && _loaded)
+            {
+                e.Handled = true;
+                var button = action == RecordingPreviewAction.Save ? downloadButton : copyButton;
+                if (button.IsEnabled)
+                    button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }
+            else if (e.Key == Key.Escape)
             {
                 if (_speedPopup.IsOpen)
                     _speedPopup.IsOpen = false;
@@ -328,6 +343,15 @@ internal sealed partial class RecordingPreviewWindow : Window
             {
                 TogglePlayback();
                 e.Handled = true;
+            }
+        };
+        Closing += (_, e) =>
+        {
+            if (!e.Cancel && !Dispatcher.HasShutdownStarted)
+            {
+                e.Cancel = !_actions.CanClose(() => MessageBox.Show(this,
+                    "录屏仍在导出或复制。要取消未完成的操作并关闭预览吗？\n已保存的原始录屏不会被删除。",
+                    "Flick", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
             }
         };
         Closed += (_, _) =>

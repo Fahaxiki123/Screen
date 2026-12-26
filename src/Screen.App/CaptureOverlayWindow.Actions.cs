@@ -1,11 +1,6 @@
 using System.Windows;
 using System.Windows.Input;
-using System.Windows.Media;
-using System.Windows.Media.Animation;
 using System.Windows.Controls;
-using System.Windows.Shapes;
-using Path = System.IO.Path;
-using Microsoft.Win32;
 using Screen.Core;
 
 namespace Screen.App;
@@ -207,7 +202,7 @@ internal sealed partial class CaptureOverlayWindow
         {
             _ocrCard.Visibility = Visibility.Collapsed;
             _translationPopup.IsOpen = false;
-            await TranslateSelectionAsync(_settingsStore.Load().Translation.TargetLanguage);
+            await TranslateSelectionAsync();
         }
         catch (Exception ex)
         {
@@ -224,13 +219,12 @@ internal sealed partial class CaptureOverlayWindow
         // 选区或标注在打开 OCR 卡后已变化时，拒绝使用过期原文，重新按最新像素识别。
         if (request.Revision != _textCache.Revision)
         {
-            await TranslateSelectionAsync(_settingsStore.Load().Translation.TargetLanguage, displayModeOverride: TranslationDisplayMode.Card);
+            await TranslateSelectionAsync(displayModeOverride: TranslationDisplayMode.Card);
             return;
         }
         try
         {
-            var requireCloud = SelectionTextCache.RequiresCloudTranslationOcr(_settingsStore.Load(), _credentialService);
-            var cloudSatisfied = !requireCloud || request.Document?.UsedOnlineService == true;
+            var cloudSatisfied = request.Document?.UsedOnlineService == true;
             if (!request.IsEdited && !request.IsDirectText && request.Document is { } document)
             {
                 _textCache.TryStoreImageOcr(request.Revision, document, cloudSatisfied);
@@ -243,9 +237,7 @@ internal sealed partial class CaptureOverlayWindow
                 cloudSatisfied,
                 isEdited: request.IsEdited,
                 isDirectText: request.IsDirectText);
-            var targetLanguage = _settingsStore.Load().Translation.TargetLanguage;
             await TranslateSelectionAsync(
-                targetLanguage,
                 displayModeOverride: TranslationDisplayMode.Card,
                 explicitSourceText: request.Text,
                 explicitSourceLanguage: request.LanguageTag,
@@ -271,14 +263,10 @@ internal sealed partial class CaptureOverlayWindow
             var currentSource = _translationCard.CurrentSourceText;
             var detectedLanguage = OcrQualityEvaluator.DetectLanguage(currentSource);
             var isEdited = _translationCard.IsSourceEdited;
-            if (isEdited)
-            {
-                _textCache.TryStoreCardSource(_translationCard.SourceRevision, currentSource, detectedLanguage,
-                    "已编辑文本", cloudSatisfied: false, isEdited: true);
-                _translationCard.AcceptSourceEdit();
-            }
+            _translationCard.CommitSourceEdit();
             if (string.IsNullOrWhiteSpace(currentSource))
             {
+                CancelTranslation();
                 _translationCard.SetError("原文为空，请输入文字后再重译。");
                 PositionFloatingPanels();
                 return;
@@ -296,7 +284,7 @@ internal sealed partial class CaptureOverlayWindow
     }
 
     private async Task TranslateSelectionAsync(
-        string targetLanguage,
+        string? targetLanguage = null,
         TranslationDisplayMode? displayModeOverride = null,
         string? explicitSourceText = null,
         string? explicitSourceLanguage = null,
@@ -312,6 +300,7 @@ internal sealed partial class CaptureOverlayWindow
         _surface.Tool = CaptureTool.Select;
         UpdateDrawingSelection();
         var settings = _settingsStore.Load();
+        targetLanguage ??= settings.Translation.TargetLanguage;
         var effectiveDisplayMode = displayModeOverride ?? settings.TranslationDisplayMode;
         _inPlaceMode = effectiveDisplayMode == TranslationDisplayMode.InPlace;
         // 仅取消不释放前一个令牌源，防止在途任务创建链接令牌时抛出 ObjectDisposedException。
@@ -352,7 +341,14 @@ internal sealed partial class CaptureOverlayWindow
             string sourceText;
             string sourceLanguage;
             string extractedBy;
-            var requireCloud = SelectionTextCache.RequiresCloudTranslationOcr(settings, _credentialService);
+            bool editedDraft = false;
+            // Check credentials only if they could invalidate a cached local result.
+            // New OCR already applies the configured policy in SmartOcrEngine.
+            var requireCloud = string.IsNullOrWhiteSpace(explicitSourceText)
+                && _textCache.TryGetCardSource(false, out var prior)
+                && !prior.IsEdited && !prior.CloudSatisfied
+                && await Task.Run(() => SelectionTextCache.RequiresCloudTranslationOcr(settings, _credentialService), cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
 
             if (!string.IsNullOrWhiteSpace(explicitSourceText))
             {
@@ -364,6 +360,7 @@ internal sealed partial class CaptureOverlayWindow
             }
             else if (_textCache.TryGetCardSource(requireCloud, out var cachedSource))
             {
+                editedDraft = cachedSource.IsEdited;
                 sourceText = cachedSource.Text;
                 sourceLanguage = cachedSource.LanguageTag;
                 extractedBy = string.IsNullOrWhiteSpace(cachedSource.ProviderName) ? "缓存原文" : cachedSource.ProviderName;
@@ -373,9 +370,8 @@ internal sealed partial class CaptureOverlayWindow
                 var directDocument = await TryExtractDirectTextAsync(cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 var isDirectText = directDocument is not null;
-                var document = directDocument ?? await OcrCard.RecognizeAutomaticallyAsync(
-                    _ocrEngine, _surface.RenderSelection(), purpose: OcrRecognitionPurpose.Translation,
-                    cancellationToken: cancellationToken);
+                var document = directDocument ?? await OcrCard.RecognizeSelectionAsync(
+                    _ocrEngine, _surface.RenderSelectionAsync, OcrRecognitionPurpose.Translation, cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 if (capturedRevision != _textCache.Revision)
                 {
@@ -384,7 +380,7 @@ internal sealed partial class CaptureOverlayWindow
                 sourceText = OcrTextFormatter.Format(document);
                 sourceLanguage = document.LanguageTag;
                 extractedBy = string.IsNullOrWhiteSpace(document.ProviderName) ? "文字识别" : document.ProviderName;
-                var cloudSatisfied = !requireCloud || document.UsedOnlineService || !isDirectText;
+                var cloudSatisfied = document.UsedOnlineService || !isDirectText;
                 _textCache.TryStoreCardSource(
                     capturedRevision,
                     sourceText,
@@ -405,9 +401,15 @@ internal sealed partial class CaptureOverlayWindow
             }
 
             _translationCard.SetSourceLanguage(sourceLanguage);
-            _translationCard.SetSourceText(sourceText, capturedRevision);
+            _translationCard.SetSourceText(sourceText, capturedRevision, editedDraft);
             if (string.IsNullOrWhiteSpace(sourceText))
             {
+                if (editedDraft)
+                {
+                    _translationCard.SetError("原文已清空，请输入文字后再重译。");
+                    PositionFloatingPanels();
+                    return;
+                }
                 _translationCard.SetStatus("未识别到可翻译文字");
                 _translationCard.Complete();
                 return;
@@ -425,13 +427,13 @@ internal sealed partial class CaptureOverlayWindow
                 firstTokenSeconds ??= timer.Elapsed.TotalSeconds - extractionSeconds;
                 _translationCard.SetText(text);
             });
-            var result = await _translationProvider.TranslateAsync(
-                sourceText,
-                sourceLanguage,
-                settings.Translation with { TargetLanguage = targetLanguage },
-                TranslationCredentialStore.ReadSaved(settings.Translation, _credentialService),
-                progress,
-                cancellationToken);
+            // Keep credential access and the synchronous part of the first
+            // HTTP request (serialization, proxy initialization) off the UI.
+            var profile = settings.Translation with { TargetLanguage = targetLanguage };
+            var result = await Task.Run(() => _translationProvider.TranslateAsync(
+                sourceText, sourceLanguage, profile,
+                TranslationCredentialStore.ReadForRequest(profile, _credentialService),
+                progress, cancellationToken), cancellationToken);
             if (operation.IsCancellationRequested || capturedRevision != _textCache.Revision)
             {
                 return;
@@ -538,111 +540,84 @@ internal sealed partial class CaptureOverlayWindow
             cancellationToken);
     }
 
-    private void Pin(object sender, RoutedEventArgs e)
-    {
-        if (!_surface.IsSelectionCommitted || _surface.Selection.IsEmpty)
-        {
-            return;
-        }
-        var image = _surface.RenderSelection();
-        var region = _surface.Selection;
-        _pinManager.Pin(image, new PixelRect(
-            _frame.ScreenBounds.X + region.X,
-            _frame.ScreenBounds.Y + region.Y,
-            region.Width,
-            region.Height));
-        Close();
-    }
-
-    private void Save(object sender, RoutedEventArgs e)
-    {
-        if (!_surface.IsSelectionCommitted || _surface.Selection.IsEmpty)
-        {
-            return;
-        }
-        var settings = _settingsStore.Load();
-        var initialDirectory = Directory.Exists(settings.SaveDirectory)
-            ? settings.SaveDirectory
-            : Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
-        var dialog = new SaveFileDialog
-        {
-            Title = "保存截图",
-            Filter = "PNG 图片 (*.png)|*.png",
-            DefaultExt = ".png",
-            AddExtension = true,
-            FileName = $"Screenshot-{DateTime.Now:yyyyMMdd-HHmmss}.png",
-            InitialDirectory = initialDirectory,
-            RestoreDirectory = true
-        };
-        if (dialog.ShowDialog(this) != true)
-        {
-            return;
-        }
-        try
-        {
-            BitmapUtilities.SavePng(_surface.RenderSelection(), dialog.FileName);
-            settings.SaveDirectory = Path.GetDirectoryName(dialog.FileName) ?? initialDirectory;
-            _settingsStore.Update(latest => latest.SaveDirectory = settings.SaveDirectory);
-            Close();
-        }
-        catch (Exception ex)
-        {
-            SimpleLogger.LogError("Failed to save screenshot", ex);
-            MessageBox.Show(this, $"保存截图失败：{ex.Message}", "Flick", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
-    }
-
+    private enum ScreenshotOutput { Copy, Save, Pin }
     private bool _finishing;
 
-    private void Finish(object sender, RoutedEventArgs e)
+    private async void Pin(object sender, RoutedEventArgs e) => await ExportSelectionAsync(ScreenshotOutput.Pin);
+    private async void Save(object sender, RoutedEventArgs e) => await ExportSelectionAsync(ScreenshotOutput.Save);
+    private async void Finish(object sender, RoutedEventArgs e) => await ExportSelectionAsync(ScreenshotOutput.Copy);
+
+    private async Task ExportSelectionAsync(ScreenshotOutput action)
     {
-        if (_finishing || !_surface.IsSelectionCommitted || _surface.Selection.IsEmpty)
-        {
+        if (_finishing || _captureClosed || !_surface.IsSelectionCommitted || _surface.Selection.IsEmpty)
             return;
-        }
+
+        _finishing = true;
+        var region = _surface.Selection;
+        string? feedback = null;
         try
         {
-            BitmapUtilities.CopyToClipboard(_surface.RenderSelection());
+            var path = action == ScreenshotOutput.Save ? ScreenshotFile.PickPath(this, _settingsStore, "截图") : null;
+            if (_captureClosed || (action == ScreenshotOutput.Save && path is null))
+                return;
+
+            // Freeze the exact selected pixels, including masks and any displayed translation.
+            // Keep the window and annotations available if encoding or clipboard access fails.
+            _root.IsHitTestVisible = false;
+            Cursor = Cursors.Wait;
+            var image = await _surface.RenderSelectionAsync(CancellationToken.None);
+            if (_captureClosed)
+                return;
+            switch (action)
+            {
+                case ScreenshotOutput.Save:
+                    feedback = await ScreenshotFile.SavePngAndRememberDirectoryAsync(image, path!, _settingsStore)
+                        ?? "截图已保存";
+                    break;
+                case ScreenshotOutput.Pin:
+                    _pinManager.Pin(image, region with
+                    {
+                        X = _frame.ScreenBounds.X + region.X,
+                        Y = _frame.ScreenBounds.Y + region.Y
+                    });
+                    break;
+                default:
+                    BitmapUtilities.CopyToClipboard(image);
+                    break;
+            }
         }
         catch (Exception ex)
         {
-            SimpleLogger.LogError("Failed to copy screenshot to clipboard", ex);
-            MessageBox.Show(this, ex.Message, "Flick", MessageBoxButton.OK, MessageBoxImage.Warning);
+            SimpleLogger.LogError($"Screenshot output failed ({action})", ex);
+            var reason = action switch
+            {
+                ScreenshotOutput.Save => "保存截图失败",
+                ScreenshotOutput.Pin => "贴图失败",
+                _ => "复制失败，可按 Ctrl+S 另存为 PNG"
+            };
+            if (!_captureClosed)
+                MessageBox.Show(this, $"{reason}。\n{ex.Message}", "Flick", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-
-        _finishing = true;
-        _root.IsHitTestVisible = false;
-        var region = _surface.Selection;
-        var scaleX = _surface.ActualWidth / _frame.Width;
-        var scaleY = _surface.ActualHeight / _frame.Height;
-        var flash = new Rectangle
+        finally
         {
-            Width = region.Width * scaleX,
-            Height = region.Height * scaleY,
-            Fill = Brushes.White,
-            Opacity = 0,
-            IsHitTestVisible = false
-        };
-        Canvas.SetLeft(flash, region.X * scaleX);
-        Canvas.SetTop(flash, region.Y * scaleY);
-        Panel.SetZIndex(flash, 19);
-        _root.Children.Add(flash);
-        var exposure = new DoubleAnimationUsingKeyFrames();
-        exposure.KeyFrames.Add(new LinearDoubleKeyFrame(0.55, TimeSpan.FromMilliseconds(85)));
-        exposure.KeyFrames.Add(new LinearDoubleKeyFrame(0, TimeSpan.FromMilliseconds(280)));
-        exposure.Completed += (_, _) =>
-        {
-            if (_captureClosed)
+            if (!_captureClosed)
             {
-                return;
+                _root.IsHitTestVisible = true;
+                Cursor = Cursors.Cross;
             }
+            _finishing = false;
+        }
+
+        // Close immediately so the next shortcut works while the noninteractive toast fades.
+        if (!_captureClosed)
             Close();
+        if (feedback is not null)
+            HintToastWindow.Show(feedback);
+        else if (action == ScreenshotOutput.Copy)
             HintToastWindow.ShowCopied(new NativeMethods.NativePoint(
                 _frame.ScreenBounds.X + region.X + region.Width / 2,
                 _frame.ScreenBounds.Y + region.Y + region.Height / 2));
-        };
-        flash.BeginAnimation(OpacityProperty, exposure);
     }
 
     private void StartLongCapture(object sender, RoutedEventArgs e)
@@ -676,7 +651,7 @@ internal sealed partial class CaptureOverlayWindow
 
     private void BeginRecordingFromPanel()
     {
-        if (!_recordingMode || !_surface.IsSelectionCommitted || _surface.Selection.IsEmpty)
+        if (!_recordingMode || _recordingSettings is null || !_surface.IsSelectionCommitted || _surface.Selection.IsEmpty)
         {
             return;
         }
@@ -686,13 +661,7 @@ internal sealed partial class CaptureOverlayWindow
             _frame.ScreenBounds.Y + selection.Y,
             selection.Width,
             selection.Height);
-        RecordingRegionConfirmed?.Invoke(this, new RecordingSelection(
-            region,
-            _showCursorChoice,
-            _showClickEffectsChoice,
-            _recordingFormat == RecordingExportFormat.Mp4 && _recordSystemAudioChoice,
-            _recordingFormat == RecordingExportFormat.Mp4 && _recordMicrophoneChoice,
-            _recordingFormat));
+        RecordingRegionConfirmed?.Invoke(this, _recordingSettings.CreateSelection(region));
     }
 
     private void StartRegionRecording(object sender, RoutedEventArgs e)
@@ -730,9 +699,36 @@ internal sealed partial class CaptureOverlayWindow
         await host.StartRecordingWithRegionAsync(selection, border);
     }
 
+    private bool _keyboardNavigation;
+
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
         if (_finishing)
+        {
+            e.Handled = true;
+            return;
+        }
+        var focused = Keyboard.FocusedElement as DependencyObject ?? e.OriginalSource as DependencyObject;
+        if (e.Key == Key.Tab)
+            _keyboardNavigation = true;
+        if (CaptureKeyboardRouting.PreserveTextInput(e.Key, focused))
+            return;
+        if (e.Key == Key.Escape && _translationPopup.IsOpen)
+        {
+            _translationPopup.IsOpen = false;
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.Enter && _keyboardNavigation && focused is Button { IsEnabled: true } button)
+        {
+            e.Handled = true;
+            if (!e.IsRepeat)
+                button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            return;
+        }
+        if (!_translationPopup.IsOpen && !_ocrCard.IsKeyboardFocusWithin && !_translationCard.IsKeyboardFocusWithin
+            && !_stylePanel.IsKeyboardFocusWithin && _recordingPanel?.IsKeyboardFocusWithin != true
+            && (!_keyboardNavigation || focused is not Button) && _surface.TrySelectionKey(e.Key, Keyboard.Modifiers))
         {
             e.Handled = true;
             return;
@@ -751,13 +747,6 @@ internal sealed partial class CaptureOverlayWindow
                 BeginRecordingFromPanel();
             }
             e.Handled = true;
-            return;
-        }
-
-        if (CaptureKeyboardRouting.PreserveTextInput(
-                e.Key,
-                Keyboard.FocusedElement as DependencyObject ?? e.OriginalSource as DependencyObject))
-        {
             return;
         }
 
@@ -807,12 +796,13 @@ internal sealed partial class CaptureOverlayWindow
                 e.Handled = true;
             }
         }
-        else if (e.Key == Key.Z && Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
+        else if (e.Key == Key.Z && Keyboard.Modifiers == ModifierKeys.Control)
         {
             _surface.Undo();
             e.Handled = true;
         }
-        else if (e.Key == Key.Y && Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
+        else if ((e.Key == Key.Y && Keyboard.Modifiers == ModifierKeys.Control)
+            || (e.Key == Key.Z && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift)))
         {
             _surface.Redo();
             e.Handled = true;

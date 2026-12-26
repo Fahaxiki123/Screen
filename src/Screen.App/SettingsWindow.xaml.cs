@@ -41,6 +41,7 @@ public partial class SettingsWindow : Window
     private Button? _captureHotKeyButton;
     private Button? _clickThroughRecoveryHotKeyButton;
     private Button? _recordHotKeyButton;
+    private Button? _recordShortcutButton;
     private (Button Button, string PropertyName)? _hotKeyEditor;
 
     // 识别与翻译页按服务商动态显隐的配置分区。
@@ -120,6 +121,7 @@ public partial class SettingsWindow : Window
         _viewModel = new SettingsViewModel(store, credentials, setStartupEnabled, setHotKeyPriority);
         DataContext = _viewModel;
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        Activated += (_, _) => _viewModel.RefreshCapturePreferences();
 
         BuildNavigation();
         ShowPage("general");
@@ -291,6 +293,14 @@ public partial class SettingsWindow : Window
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(SettingsViewModel.RecordHotKey))
+        {
+            foreach (var button in new[] { _recordShortcutButton, _recordHotKeyButton })
+            {
+                if (button is not null && button != _hotKeyEditor?.Button)
+                    button.Content = BuildKeycapPanel(_viewModel.RecordHotKey);
+            }
+        }
         if (_testedInputs is not null && _testedInputs != _viewModel.BuildTranslationTestInputs())
         {
             ResetTranslationTest();

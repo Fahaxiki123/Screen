@@ -55,6 +55,8 @@ public partial class SettingsWindow
         AddGroup(page, "全局快捷键", out var shortcuts);
         _captureHotKeyButton = CreateHotKeyButton(nameof(SettingsViewModel.HotKey));
         AddSettingRow(shortcuts, LucideIconKind.ScanLine, "截图快捷键", "全局唤起区域截图，支持直接使用 F1–F24", _captureHotKeyButton);
+        _recordShortcutButton = CreateHotKeyButton(nameof(SettingsViewModel.RecordHotKey));
+        AddSettingRow(shortcuts, LucideIconKind.Video, "录屏快捷键", "打开录屏选区，与录屏页的快捷键同步", _recordShortcutButton);
         _clickThroughRecoveryHotKeyButton = CreateHotKeyButton(nameof(SettingsViewModel.ClickThroughRecoveryHotKey));
         AddSettingRow(shortcuts, LucideIconKind.Pin, "恢复贴图操作", "解除全部贴图的鼠标穿透，支持直接使用 F1–F24", _clickThroughRecoveryHotKeyButton);
 
@@ -62,6 +64,7 @@ public partial class SettingsWindow
         AddSettingRow(priority, LucideIconKind.Keyboard, "快捷键优先交给 Flick",
             "开启后，已设置的组合优先触发 Flick，其他软件可能收不到这些按键",
             CreateBoundToggle(nameof(SettingsViewModel.PreferScreenHotKeys)));
+        AddFootnote(priority, "截图时按 Ctrl+A 选择全屏，方向键微调位置，按住 Shift 每次移动 10 像素。");
         return page;
     }
 
@@ -76,15 +79,16 @@ public partial class SettingsWindow
             CreateBoundComboBox(nameof(SettingsViewModel.RecordingQualityIndex),
                 ["流畅（4 Mbps）", "标准（8 Mbps）", "高清（12 Mbps）"]));
 
-        AddGroup(page, "光标与声音", out var inputs);
-        AddSettingRow(inputs, LucideIconKind.MousePointer2, "录制鼠标光标", "在录屏画面中显示鼠标指针",
-            CreateBoundToggle(nameof(SettingsViewModel.RecordingShowCursor)));
-        AddSettingRow(inputs, LucideIconKind.MousePointer2, "点击波纹特效", "鼠标左键点击时显示扩散圆环，可在录制准备栏临时切换",
-            CreateBoundToggle(nameof(SettingsViewModel.RecordingClickEffects)));
-        AddSettingRow(inputs, LucideIconKind.Volume2, "录制系统声音", "采集扬声器正在播放的声音（WASAPI 环回）",
-            CreateBoundToggle(nameof(SettingsViewModel.RecordingSystemAudio)));
+        AddGroup(page, "声音与光标", out var inputs);
         AddSettingRow(inputs, LucideIconKind.Mic, "录制麦克风", "与系统声音自动混音，无设备时自动跳过",
             CreateBoundToggle(nameof(SettingsViewModel.RecordingMicrophone)));
+        AddSettingRow(inputs, LucideIconKind.Volume2, "录制系统声音", "采集扬声器或耳机中播放的声音",
+            CreateBoundToggle(nameof(SettingsViewModel.RecordingSystemAudio)));
+        AddSettingRow(inputs, LucideIconKind.MousePointer2, "录制鼠标光标", "在录屏画面中显示鼠标指针",
+            CreateBoundToggle(nameof(SettingsViewModel.RecordingShowCursor)));
+        AddSettingRow(inputs, LucideIconKind.MousePointer2, "点击波纹特效", "鼠标左键点击时显示扩散圆环",
+            CreateBoundToggle(nameof(SettingsViewModel.RecordingClickEffects)));
+        AddFootnote(inputs, "录制准备栏会记住格式、系统声音、麦克风和点击波纹。切换到 GIF 时静音，切回 MP4 后恢复声音设置。");
 
         AddGroup(page, "录屏快捷键", out var shortcuts);
         _recordHotKeyButton = CreateHotKeyButton(nameof(SettingsViewModel.RecordHotKey));

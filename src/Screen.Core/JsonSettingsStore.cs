@@ -89,6 +89,10 @@ public sealed class JsonSettingsStore
                 }
                 : defaults.Translation;
             settings.Recording ??= new RecordingProfile();
+            if (!Enum.IsDefined(settings.Recording.Format))
+            {
+                settings.Recording = settings.Recording with { Format = RecordingExportFormat.Mp4 };
+            }
             if (!Enum.IsDefined(settings.TranslationDisplayMode))
             {
                 settings.TranslationDisplayMode = TranslationDisplayMode.Card;
@@ -136,11 +140,13 @@ public sealed class JsonSettingsStore
     /// <summary>
     /// Persist normalized settings on upgrade, without reading or changing any credentials.
     /// </summary>
-    public bool TryMigrateLegacyDefaultProvider()
+    public bool TryMigrateLegacyDefaultProvider() => TryMigrateLegacyDefaultProvider(out _);
+
+    internal bool TryMigrateLegacyDefaultProvider(out AppSettings latest)
     {
         lock (_gate)
         {
-            var latest = Load(out var needsMigration);
+            latest = Load(out var needsMigration);
             if (!needsMigration || latest.SchemaVersion > AppSettings.CurrentSchemaVersion)
             {
                 return false;

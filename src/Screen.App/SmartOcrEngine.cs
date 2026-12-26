@@ -16,7 +16,7 @@ internal sealed class SmartOcrEngine(
     public bool IsLanguageAvailable(string languageTag) => true;
 
     public Task WarmUpAsync(CancellationToken cancellationToken = default) =>
-        local.WarmUpAsync(cancellationToken);
+        Task.Run(() => local.WarmUpAsync(cancellationToken), cancellationToken);
 
     public Task<OcrDocument> RecognizeAsync(
         PixelBuffer image,
@@ -30,13 +30,17 @@ internal sealed class SmartOcrEngine(
         OcrRecognitionPurpose purpose,
         CancellationToken cancellationToken = default)
     {
+        // Even a cache hit in the OCR engine can otherwise perform disk I/O,
+        // Credential Manager calls and native initialization on the UI thread.
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        cancellationToken.ThrowIfCancellationRequested();
         var settings = settingsStore.Load();
         var profile = settings.Ocr ?? new OcrProfile();
-        var secretId = _readCredential(OcrProfile.TencentSecretIdCredentialName);
-        var secretKey = _readCredential(OcrProfile.TencentSecretKeyCredentialName);
-        var cloudAvailable = profile.Mode != OcrProviderMode.LocalOnly
-                             && !string.IsNullOrWhiteSpace(secretId)
-                             && !string.IsNullOrWhiteSpace(secretKey);
+        var secretId = profile.Mode == OcrProviderMode.LocalOnly
+            ? null : _readCredential(OcrProfile.TencentSecretIdCredentialName);
+        var secretKey = string.IsNullOrWhiteSpace(secretId)
+            ? null : _readCredential(OcrProfile.TencentSecretKeyCredentialName);
+        var cloudAvailable = !string.IsNullOrWhiteSpace(secretKey);
         var preferCloud = profile.Mode == OcrProviderMode.CloudFirst
                           || purpose == OcrRecognitionPurpose.Translation && profile.UseCloudForTranslation;
 

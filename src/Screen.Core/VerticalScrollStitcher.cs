@@ -1,16 +1,13 @@
-using System.Runtime.InteropServices;
-
 namespace Screen.Core;
 
 public sealed class VerticalScrollStitcher : IScrollStitcher
 {
-    private const int MinimumOverlap = 48;
     private const int MaximumFixedBand = 600;
     private const int MaximumHeight = 100_000;
     private const long MaximumOutputBytes = 512L * 1024 * 1024;
     private const long MaximumInputBytes = 512L * 1024 * 1024;
     private const long MaximumWorkingBytes = 768L * 1024 * 1024;
-    private const double MaximumAcceptedError = 18.0;
+    private const double MaximumStationaryError = 18.0;
     private const int OverlayTileSize = 8;
     private const int HorizontalSamples = 96;
 
@@ -45,13 +42,15 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
     internal readonly record struct FixedBands(int Header, int Footer);
 
     internal sealed record Layout(
-        PixelBuffer[] Frames, int[] Origins, StitchSeam[] Seams, FixedBands[] Bands)
+        PixelBuffer[] Frames, int[] Origins, StitchSeam[] Seams, FixedBands[] Bands, int[] Cuts, int AcceptedCount)
     {
         public int Width => Frames[0].Width;
         public int FrameHeight => Frames[0].Height;
         public int Height => checked(Origins[^1] + FrameHeight);
         public int FirstHeader => Bands.Length == 0 ? 0 : Bands[0].Header;
         public int LastFooter => Bands.Length == 0 ? 0 : Bands[^1].Footer;
+        public int OutputStart(int index) => index == 0 ? 0 : Cuts[index - 1];
+        public int OutputEnd(int index) => index == Cuts.Length ? Height : Cuts[index];
 
         // Each join trims its incoming header and outgoing footer. Applying a
         // later, larger header to already placed viewports can leave uncovered rows.
@@ -65,19 +64,21 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
     }
 
     /// <summary>Matches each new viewport once. One writer admits frames while preview can take snapshots.</summary>
-    internal sealed class Session
+    internal sealed class Session(bool compact = false)
     {
         private readonly object _gate = new();
         private readonly List<PixelBuffer> _frames = [];
         private readonly List<int> _origins = [];
         private readonly List<StitchSeam> _seams = [];
         private readonly List<FixedBands> _bands = [];
+        private readonly List<int> _cuts = [];
+        private int _acceptedCount;
         private byte[]? _previousSamples;
         private long _inputBytes;
 
         public int Count
         {
-            get { lock (_gate) return _frames.Count; }
+            get { lock (_gate) return _acceptedCount; }
         }
 
         public PixelBuffer? LastFrame
@@ -89,7 +90,8 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
         {
             lock (_gate)
             {
-                return new Layout(_frames.ToArray(), _origins.ToArray(), _seams.ToArray(), _bands.ToArray());
+                return new Layout(_frames.ToArray(), _origins.ToArray(), _seams.ToArray(), _bands.ToArray(),
+                    _cuts.ToArray(), _acceptedCount);
             }
         }
 
@@ -122,7 +124,9 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
             var currentSamples = SampleRows(current);
             var previousSamples = _previousSamples!;
             var sampleWidth = Math.Min(width, HorizontalSamples);
-            var (stationaryError, hasStationaryAgreement) = CompareStationary(previousSamples, currentSamples);
+            var (stationaryError, hasStationaryAgreement, localAnimation) = CompareStationary(previousSamples, currentSamples, sampleWidth);
+            if (localAnimation)
+                return (false, null);
             if (stationaryError == 0)
             {
                 return HasVerticalDetail(previousSamples, sampleWidth)
@@ -138,53 +142,107 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
                 fixedFooter = 0;
             }
 
-            var match = FindBestOverlap(previousSamples, currentSamples, sampleWidth, height, fixedHeader, fixedFooter, reverse: false, cancellationToken);
-            // An exact, unambiguous downward match cannot be improved by an
-            // upward search. This is the common browser-scrolling path.
-            var reverseMatch = match.Overlap >= MinimumOverlap && match.Error == 0
-                ? (Overlap: 0, Error: double.MaxValue)
-                : FindBestOverlap(previousSamples, currentSamples, sampleWidth, height, fixedHeader, fixedFooter, reverse: true, cancellationToken);
-            // Local animation can change viewport pixels without scrolling. A
-            // shifted candidate must beat the unshifted viewport convincingly.
-            if (hasStationaryAgreement && stationaryError <= MaximumAcceptedError
-                && stationaryError - Math.Min(match.Error, reverseMatch.Error) <= AmbiguityMargin(stationaryError))
+            var match = ScrollMotionMatcher.Find(previousSamples, currentSamples, sampleWidth,
+                height, fixedHeader, fixedFooter, cancellationToken);
+            if (match.Distance == 0 && !hasStationaryAgreement && width > sampleWidth)
             {
-                return (false, null);
+                // If few strokes remain in the overlap, the normal grid can miss the thin
+                // corners of an image frame. Capture bright/dark extrema only on failure.
+                var detail = HorizontalSamples * 2;
+                match = ScrollMotionMatcher.Find(SampleExtrema(previous, cancellationToken), SampleExtrema(current, cancellationToken),
+                    detail, height, fixedHeader, fixedFooter, cancellationToken);
             }
-            if (reverseMatch.Overlap >= MinimumOverlap
-                && reverseMatch.Error <= MaximumAcceptedError
-                && (match.Overlap < MinimumOverlap
-                    || match.Error > MaximumAcceptedError
-                    || reverseMatch.Error + AmbiguityMargin(reverseMatch.Error) < match.Error))
+            var replaceTail = false;
+            if (compact && index >= 2 && match.Distance == 0 && !hasStationaryAgreement)
+            {
+                // A transient repaint in the newest viewport can spoil both its outgoing
+                // edge and the proposed seam. Realign directly to the preceding anchor
+                // only when that pair has a strong match beyond our verified end.
+                var anchor = _frames[^2];
+                var priorStep = _origins[^1] - _origins[^2];
+                var header = Math.Max(_bands[^1].Header, fixedHeader);
+                var footer = Math.Max(_bands[^1].Footer, fixedFooter);
+                var body = height - header - footer;
+                if (priorStep < body / 2)
+                {
+                    var retry = ScrollMotionMatcher.Find(SampleRows(anchor), currentSamples, sampleWidth,
+                        height, header, footer, cancellationToken);
+                    if (retry.Distance > priorStep && retry.Distance <= body * 2 / 3 && retry.Error <= 3)
+                    {
+                        match = retry with { Distance = retry.Distance - priorStep };
+                        fixedHeader = header;
+                        fixedFooter = footer;
+                        replaceTail = true;
+                    }
+                }
+            }
+            if (match.Distance == 0)
+            {
+                // A blinking cursor or hover repaint has no shared moving edges. A changed
+                // page without a verified overlap must stay out of the output.
+                return hasStationaryAgreement && stationaryError <= MaximumStationaryError
+                    ? (false, null)
+                    : (false, $"Frame {index + 1} could not be joined reliably (insufficient moving detail).");
+            }
+            if (match.Distance < 0)
             {
                 return (false, $"Frame {index + 1} moved upward; scroll capture only accepts downward movement.");
             }
-            if (match.Overlap < MinimumOverlap || match.Error > MaximumAcceptedError)
+            var scrollDistance = match.Distance;
+            var origin = checked(_origins[^1] + scrollDistance);
+            // A smooth wheel gesture can produce dozens of nearby viewports. Validate
+            // each step against its immediate predecessor, but replace the tail while
+            // the incoming viewport still substantially overlaps the preceding anchor.
+            // Never mutate a published frame: previews may still be reading it.
+            if (compact && index >= 2)
             {
-                return (false, $"Frame {index + 1} could not be joined reliably (error {match.Error:F1}).");
+                var header = Math.Max(_bands[^1].Header, fixedHeader);
+                var footer = Math.Max(_bands[^1].Footer, fixedFooter);
+                var combined = origin - _origins[^2];
+                if (replaceTail || combined <= (height - header - footer) * 2 / 5)
+                {
+                    replaceTail = true;
+                    nextInputBytes -= (long)previous.Stride * height;
+                    fixedHeader = header;
+                    fixedFooter = footer;
+                    index--;
+                }
             }
-
-            var previousContentBottom = height - fixedFooter;
-            var scrollDistance = previousContentBottom - match.Overlap - fixedHeader;
             if (nextInputBytes > MaximumInputBytes)
             {
                 return (false, "The long screenshot input-frame memory limit was reached.");
             }
 
-            var origin = checked(_origins[^1] + scrollDistance);
             var outputHeight = checked(origin + height);
             if (ExceedsOutputLimit(width, outputHeight, nextInputBytes))
             {
                 return (false, "The long screenshot memory limit was reached.");
             }
 
+            var delta = origin - _origins[index - 1];
+            var overlap = height - fixedHeader - fixedFooter - delta;
+            var cut = origin + ScrollSeamSelector.Select(_frames[index - 1], current, delta, fixedHeader, overlap);
+            if (index > 1)
+            {
+                cut = Math.Max(cut, _cuts[index - 2]);
+            }
             lock (_gate)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (replaceTail)
+                {
+                    _frames.RemoveAt(index);
+                    _origins.RemoveAt(index);
+                    _bands.RemoveAt(index - 1);
+                    _seams.RemoveAt(index - 1);
+                    _cuts.RemoveAt(index - 1);
+                }
                 _frames.Add(current);
                 _origins.Add(origin);
-                _seams.Add(new StitchSeam(index, fixedHeader, match.Overlap, match.Error, origin));
+                _seams.Add(new StitchSeam(_acceptedCount, fixedHeader, overlap, match.Error, origin));
+                _acceptedCount++;
                 _bands.Add(new FixedBands(fixedHeader, fixedFooter));
+                _cuts.Add(cut);
                 _inputBytes = nextInputBytes;
                 _previousSamples = currentSamples;
             }
@@ -199,6 +257,7 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
                 cancellationToken.ThrowIfCancellationRequested();
                 _frames.Add(frame);
                 _origins.Add(0);
+                _acceptedCount = 1;
                 _inputBytes = checked((long)frame.Stride * frame.Height);
                 _previousSamples = samples;
             }
@@ -218,10 +277,12 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
             throw new ArgumentException("At least one frame is required.", nameof(layout));
         }
         cancellationToken.ThrowIfCancellationRequested();
+        var sidebars = ScrollSidebars.Detect(layout, cancellationToken);
         var overlays = layout.Frames.Length < 2
             ? Array.Empty<PixelRect>()
-            : DetectStableOverlays(layout, cancellationToken);
+            : DetectStableOverlays(layout, sidebars, cancellationToken);
         var image = BuildResult(layout, overlays, cancellationToken);
+        ScrollSidebars.Apply(layout, image, sidebars, cancellationToken);
         return new StitchResult(image, layout.Seams, failureReason is null, failureReason);
     }
 
@@ -238,40 +299,33 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
         var height = layout.Height;
         var stride = checked(width * 4);
         var pixels = GC.AllocateUninitializedArray<byte>(checked(stride * height));
-        FillBackground(pixels, stride, height, frames[0].Pixels);
-
-        // The overlay exclusion machinery below only matters when overlays were
-        // detected; without them every row is a single full-width copy.
-        var hasOverlays = overlays.Count > 0;
+        // Each output row belongs to exactly one viewport. Restore small floating
+        // widgets from another frame only where the covered pixels are available.
         for (var frameIndex = 0; frameIndex < frames.Length; frameIndex++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var frame = frames[frameIndex];
-            var bottom = layout.ContentBottom(frameIndex);
-            for (var y = layout.ContentTop(frameIndex); y < bottom; y++)
+            for (var row = layout.OutputStart(frameIndex); row < layout.OutputEnd(frameIndex); row++)
             {
-                var sourceRow = y * frame.Stride;
-                var targetRow = (origins[frameIndex] + y) * stride;
-                if (!hasOverlays
-                    || (frameIndex == 0 && y < layout.FirstHeader)
+                var y = row - origins[frameIndex];
+                var targetRow = row * stride;
+                CopySpan(frame.Pixels, y * frame.Stride, pixels, targetRow, 0, width);
+                if (overlays.Count == 0 || (frameIndex == 0 && y < layout.FirstHeader)
                     || (frameIndex == frames.Length - 1 && y >= frameHeight - layout.LastFooter))
                 {
-                    CopySpan(frame.Pixels, sourceRow, pixels, targetRow, 0, width);
                     continue;
                 }
-                var intervals = GetExcludedIntervals(
-                    overlays,
-                    y,
-                    width,
-                    frameIndex,
-                    layout);
-                var startX = 0;
-                foreach (var interval in intervals)
+                foreach (var rect in overlays)
                 {
-                    CopySpan(frame.Pixels, sourceRow, pixels, targetRow, startX, interval.X);
-                    startX = interval.Right;
+                    if (y < rect.Y || y >= rect.Bottom)
+                        continue;
+                    var alternate = AlternateFrame(rect, row, frameIndex, layout, overlays);
+                    if (alternate >= 0)
+                    {
+                        var other = frames[alternate];
+                        CopySpan(other.Pixels, (row - origins[alternate]) * other.Stride, pixels, targetRow, rect.X, rect.Right);
+                    }
                 }
-                CopySpan(frame.Pixels, sourceRow, pixels, targetRow, startX, width);
             }
         }
 
@@ -288,72 +342,7 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
         return new PixelBuffer(pixels, width, height, stride);
     }
 
-    private static void FillBackground(byte[] pixels, int stride, int height, byte[] sample)
-    {
-        var b = sample.Length >= 4 ? sample[0] : (byte)0;
-        var g = sample.Length >= 4 ? sample[1] : (byte)0;
-        var r = sample.Length >= 4 ? sample[2] : (byte)0;
-        var pattern = 0xFF000000u | ((uint)r << 16) | ((uint)g << 8) | b;
-        MemoryMarshal.Cast<byte, uint>(pixels.AsSpan(0, checked(stride * height))).Fill(pattern);
-    }
-
-    private static IReadOnlyList<PixelRect> GetExcludedIntervals(
-        IReadOnlyList<PixelRect> overlays,
-        int y,
-        int width,
-        int frameIndex,
-        Layout layout)
-    {
-        var intervals = new List<PixelRect>();
-        foreach (var rect in overlays)
-        {
-            if (y < rect.Y || y >= rect.Bottom)
-            {
-                continue;
-            }
-            if (!HasAlternateCoverage(
-                    rect,
-                    layout.Origins[frameIndex] + y,
-                    frameIndex,
-                    layout,
-                    overlays))
-            {
-                continue;
-            }
-            var left = Math.Clamp(rect.X, 0, width);
-            var right = Math.Clamp(rect.Right, 0, width);
-            if (right > left)
-            {
-                intervals.Add(new PixelRect(left, 0, right - left, 1));
-            }
-        }
-        if (intervals.Count == 0)
-        {
-            return Array.Empty<PixelRect>();
-        }
-
-        intervals.Sort((first, second) => first.X - second.X);
-        var write = 0;
-        for (var index = 1; index < intervals.Count; index++)
-        {
-            if (intervals[index].X <= intervals[write].Right)
-            {
-                intervals[write] = new PixelRect(
-                    intervals[write].X,
-                    0,
-                    Math.Max(intervals[write].Right, intervals[index].Right) - intervals[write].X,
-                    1);
-            }
-            else
-            {
-                intervals[++write] = intervals[index];
-            }
-        }
-        intervals.RemoveRange(write + 1, intervals.Count - write - 1);
-        return intervals;
-    }
-
-    private static bool HasAlternateCoverage(
+    private static int AlternateFrame(
         PixelRect rectangle,
         int outputY,
         int excludedFrame,
@@ -376,10 +365,10 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
                 && rectangle.X < overlay.Right && rectangle.Right > overlay.X);
             if (!coveredByAnotherOverlay)
             {
-                return true;
+                return index;
             }
         }
-        return false;
+        return -1;
     }
 
     private static void CopySpan(byte[] source, int sourceRow, byte[] target, int targetRow, int startX, int endX)
@@ -438,71 +427,12 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
             : 0;
     }
 
-    private static (int Overlap, double Error) FindBestOverlap(
-        byte[] previous,
-        byte[] current,
-        int sampleWidth,
-        int frameHeight,
-        int fixedHeader,
-        int fixedFooter,
-        bool reverse,
-        CancellationToken cancellationToken)
-    {
-        var contentTop = fixedHeader;
-        var contentBottom = frameHeight - fixedFooter;
-        var contentHeight = contentBottom - contentTop;
-        var maximum = contentHeight - 1;
-        if (maximum < MinimumOverlap)
-        {
-            return (0, double.MaxValue);
-        }
-
-        var bestOverlap = 0;
-        var bestError = double.MaxValue;
-        var slotCount = maximum - MinimumOverlap + 1;
-        var errors = new double[slotCount];
-        // Manual scrolling can stop at any pixel. Searching only even offsets
-        // and refining a single winner misses sharp, odd-offset matches.
-        for (var overlap = maximum; overlap >= MinimumOverlap; overlap--)
-        {
-            if ((overlap & 63) == 0)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-            }
-            var previousY = reverse ? contentTop : contentBottom - overlap;
-            var currentY = reverse ? contentBottom - overlap : contentTop;
-            var error = CompareAreas(previous, previousY, current, currentY, sampleWidth, overlap,
-                bestError + AmbiguityMargin(bestError));
-            errors[overlap - MinimumOverlap] = error;
-            // A tolerance here lets successively worse matches replace the
-            // winner and drift by whole text lines. Keep the actual minimum.
-            if (error < bestError)
-            {
-                bestError = error;
-                bestOverlap = overlap;
-            }
-        }
-        var alternateError = double.MaxValue;
-        for (var overlap = MinimumOverlap; overlap <= maximum; overlap++)
-        {
-            if (Math.Abs(overlap - bestOverlap) >= 20)
-            {
-                alternateError = Math.Min(alternateError, errors[overlap - MinimumOverlap]);
-            }
-        }
-        if (alternateError <= bestError + AmbiguityMargin(bestError))
-        {
-            return (0, bestError);
-        }
-        return (bestOverlap, bestError);
-    }
-
-    private static double AmbiguityMargin(double error) => Math.Min(0.75, error * 0.15 + 0.00001);
-
-    private static (double Error, bool HasAgreement) CompareStationary(byte[] previous, byte[] current)
+    private static (double Error, bool HasAgreement, bool LocalAnimation) CompareStationary(
+        byte[] previous, byte[] current, int width)
     {
         long difference = 0;
         var changedSamples = 0;
+        int first = previous.Length, last = 0, left = width, right = 0;
         for (var index = 0; index < previous.Length; index++)
         {
             var delta = Math.Abs(previous[index] - current[index]);
@@ -510,12 +440,23 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
             if (delta > 2)
             {
                 changedSamples++;
+                first = Math.Min(first, index);
+                last = index;
+                if (right - left < width / 5)
+                {
+                    int x = index % width;
+                    left = Math.Min(left, x);
+                    right = Math.Max(right, x);
+                }
             }
         }
 
         // A moving badge can change a small part of an otherwise stationary
         // viewport. A low average alone could also hide a whole new pale page.
-        return (difference / (double)previous.Length, changedSamples <= previous.Length / 8);
+        var local = last / width - first / width <= previous.Length / width / 3;
+        var smallPatch = changedSamples > 0 && right - left < width / 5
+            && last / width - first / width < previous.Length / width / 5;
+        return (difference / (double)previous.Length, local && changedSamples <= previous.Length / 8, smallPatch);
     }
 
     private static bool HasVerticalDetail(byte[] samples, int width)
@@ -553,27 +494,31 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
         return samples;
     }
 
-    private static double CompareAreas(
-        byte[] first, int firstY, byte[] second, int secondY, int width, int height, double maximumError)
+    private static byte[] SampleExtrema(PixelBuffer frame, CancellationToken token)
     {
-        // Check every row: a fixed ~48-row grid aliases with browser line
-        // heights and can compare only whitespace at an incorrect offset.
-        var count = checked(width * height);
-        var firstOffset = firstY * width;
-        var secondOffset = secondY * width;
-        var maximumDifference = maximumError * count;
-        long difference = 0;
-        for (var offset = 0; offset < count; offset++)
+        var samples = new byte[checked(HorizontalSamples * 2 * frame.Height)];
+        for (var y = 0; y < frame.Height; y++)
         {
-            difference += Math.Abs(first[firstOffset + offset] - second[secondOffset + offset]);
-            if ((offset & 255) == 255 && difference > maximumDifference)
+            if ((y & 63) == 0)
+                token.ThrowIfCancellationRequested();
+            var row = frame.Pixels.AsSpan(frame.Stride * y, frame.Width * 4);
+            int p = 0;
+            for (var group = 0; group < HorizontalSamples; group++)
             {
-                // This lower bound already exceeds both the current best and
-                // its ambiguity margin; no remaining row can make it win.
-                break;
+                int min = 255, max = 0;
+                var end = (group + 1) * frame.Width / HorizontalSamples * 4;
+                for (; p < end; p += 4)
+                {
+                    var value = (row[p] * 29 + row[p + 1] * 150 + row[p + 2] * 77) >> 8;
+                    min = Math.Min(min, value);
+                    max = Math.Max(max, value);
+                }
+                var index = (y * HorizontalSamples + group) * 2;
+                samples[index] = (byte)min;
+                samples[index + 1] = (byte)max;
             }
         }
-        return difference / (double)count;
+        return samples;
     }
 
     private static double CompareRows(PixelBuffer first, int firstRow, PixelBuffer second, int secondRow)
@@ -598,6 +543,7 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
 
     private static PixelRect[] DetectStableOverlays(
         Layout layout,
+        ScrollSidebars.Insets sidebars,
         CancellationToken cancellationToken)
     {
         var frames = layout.Frames;
@@ -622,6 +568,10 @@ public sealed class VerticalScrollStitcher : IScrollStitcher
             {
                 var x = tileX * OverlayTileSize;
                 var tileWidth = Math.Min(OverlayTileSize, width - x);
+                if (x < sidebars.Left || x + tileWidth > width - sidebars.Right)
+                {
+                    continue;
+                }
                 var tileHeight = Math.Min(OverlayTileSize, height - y);
                 double sameError = 0;
                 double movedError = 0;

@@ -7,13 +7,10 @@ namespace Screen.App;
 internal sealed class HotKeyWindow : IDisposable
 {
     private const uint VkF12 = 0x7B;
-    private const int WmPriorityHotKey = 0x8001;
+    internal const int WmPriorityHotKey = 0x8001;
     private readonly HwndSource _source;
     private readonly Binding[] _bindings;
-    private readonly NativeMethods.KeyboardHookProc _callback;
-    private readonly HashSet<uint> _consumedKeys = [];
-    private readonly HashSet<uint> _heldWhenRegistered = [];
-    private nint _hook;
+    private PriorityHotKeyInput? _input;
     private bool _preferScreen;
 
     public HotKeyWindow()
@@ -32,7 +29,6 @@ internal sealed class HotKeyWindow : IDisposable
             CreateBinding(0x5350, () => ClickThroughRecoveryRequested?.Invoke(this, EventArgs.Empty)),
             CreateBinding(0x5352, () => RecordRequested?.Invoke(this, EventArgs.Empty))
         ];
-        _callback = PriorityKeyCallback;
         _source.AddHook(WndProc);
     }
 
@@ -63,16 +59,14 @@ internal sealed class HotKeyWindow : IDisposable
             return true;
         }
 
-        _consumedKeys.Clear();
-        RemoveHook();
-        return EnsureHook();
+        return EnsureHook(refresh: true);
     }
 
     public bool TrySetPriority(bool preferScreen)
     {
         if (_preferScreen == preferScreen)
         {
-            return true;
+            return !preferScreen || EnsureHook();
         }
         if (preferScreen)
         {
@@ -85,6 +79,7 @@ internal sealed class HotKeyWindow : IDisposable
             {
                 binding.Native.Dispose();
             }
+            UpdateHookBindings();
             return true;
         }
 
@@ -96,7 +91,7 @@ internal sealed class HotKeyWindow : IDisposable
                 binding.Native.TryRegister(chord.Modifiers | NativeMethods.ModNoRepeat, chord.Key);
             }
         }
-        ReleaseUnusedHook();
+        UpdateHookBindings();
         return true;
     }
 
@@ -119,10 +114,6 @@ internal sealed class HotKeyWindow : IDisposable
                 return false;
             }
             binding.Native.Dispose();
-            // The keycap can install a new chord during its own KeyDown. That press
-            // belongs to the editor until release, including any hardware repeats.
-            if (binding.Chord != chord && NativeMethods.GetAsyncKeyState((int)chord.Key) < 0)
-                _heldWhenRegistered.Add(chord.Key);
         }
         else if (!binding.Native.TryRegister(modifiers | NativeMethods.ModNoRepeat, chord.Key, force))
         {
@@ -130,85 +121,57 @@ internal sealed class HotKeyWindow : IDisposable
             return false;
         }
         binding.Chord = chord;
-        ReleaseUnusedHook();
+        UpdateHookBindings();
         return true;
     }
 
     // RegisterHotKey reserves F12 for the debugger even when it is absent.
     private bool UsesHook(Chord chord) => _preferScreen || chord.Key == VkF12;
 
-    private bool EnsureHook()
+    private bool EnsureHook(bool refresh = false)
     {
-        if (_hook == 0)
+        if (_input is not null && !refresh)
         {
-            _hook = NativeMethods.SetWindowsHookExW(
-                NativeMethods.WhKeyboardLl, _callback, NativeMethods.GetModuleHandle(null), 0);
-            if (_hook == 0)
-            {
-                LastNativeError = Marshal.GetLastWin32Error();
-            }
+            return true;
         }
-        return _hook != 0;
+        _input ??= new PriorityHotKeyInput(_source.Handle);
+        LastNativeError = _input.Install();
+        if (LastNativeError != 0)
+        {
+            _input.Dispose();
+            _input = null;
+            // Let AppHost fall back to RegisterHotKey while retrying priority mode.
+            _preferScreen = false;
+            return false;
+        }
+        if (refresh)
+        {
+            UpdateHookBindings();
+        }
+        return true;
     }
 
-    private void ReleaseUnusedHook()
+    private void UpdateHookBindings()
     {
-        if (!_preferScreen && _consumedKeys.Count == 0 && !_bindings.Any(binding => binding.Chord?.Key == VkF12))
+        if (_input is null)
         {
-            RemoveHook();
+            return;
         }
-    }
-
-    private nint PriorityKeyCallback(int code, nint wParam, nint lParam)
-    {
-        const int injected = 0x10;
-        if (code < 0 || (Marshal.ReadInt32(lParam, 8) & injected) != 0)
+        var targets = new List<HotKeyTarget>(_bindings.Length);
+        foreach (var binding in _bindings)
         {
-            return NativeMethods.CallNextHookEx(_hook, code, wParam, lParam);
-        }
-        var message = wParam.ToInt32();
-        var key = (uint)Marshal.ReadInt32(lParam);
-        if (message is NativeMethods.WmKeyUp or NativeMethods.WmSysKeyUp)
-        {
-            _heldWhenRegistered.Remove(key);
-            if (_consumedKeys.Remove(key))
+            if (binding.Chord is { } chord && UsesHook(chord))
             {
-                return 1;
+                targets.Add(new HotKeyTarget(binding.Id, chord.Modifiers, chord.Key));
             }
         }
-        else if (message is NativeMethods.WmKeyDown or NativeMethods.WmSysKeyDown)
+        if (targets.Count == 0 && !_preferScreen)
         {
-            if (_consumedKeys.Contains(key))
-            {
-                return 1;
-            }
-            if (_heldWhenRegistered.Contains(key))
-                return NativeMethods.CallNextHookEx(_hook, code, wParam, lParam);
-            foreach (var binding in _bindings)
-            {
-                if (binding.Chord is not { } chord || chord.Key != key || !UsesHook(chord)
-                    || chord.Modifiers != CurrentModifiers())
-                {
-                    continue;
-                }
-                if (NativeMethods.PostMessageW(_source.Handle, WmPriorityHotKey, (nuint)binding.Id, (nint)key))
-                {
-                    _consumedKeys.Add(key);
-                    return 1;
-                }
-                break;
-            }
+            _input.Dispose();
+            _input = null;
+            return;
         }
-        return NativeMethods.CallNextHookEx(_hook, code, wParam, lParam);
-    }
-
-    private static uint CurrentModifiers()
-    {
-        static bool Down(int key) => NativeMethods.GetAsyncKeyState(key) < 0;
-        return (Down(0x11) ? NativeMethods.ModControl : 0)
-             | (Down(0x10) ? NativeMethods.ModShift : 0)
-             | (Down(0x12) ? NativeMethods.ModAlt : 0)
-             | (Down(0x5B) || Down(0x5C) ? NativeMethods.ModWin : 0);
+        _input.Configure(targets.ToArray());
     }
 
     private Binding CreateBinding(int id, Action action) => new(id, action, new HotKeyRegistration(
@@ -242,9 +205,11 @@ internal sealed class HotKeyWindow : IDisposable
         {
             if (binding.Chord is not { } chord)
                 continue;
-            bool matches = message == NativeMethods.WmHotKey
-                ? binding.Native.IsActiveId(wParam.ToInt32())
-                : binding.Id == wParam.ToInt32() && chord.Key == (uint)lParam && UsesHook(chord);
+            // Reject an old queued press after a settings change, even if only the modifiers changed.
+            bool matches = ((uint)lParam & ~NativeMethods.ModNoRepeat) == ((chord.Key << 16) | chord.Modifiers)
+                && (message == NativeMethods.WmHotKey
+                    ? binding.Native.IsActiveId(wParam.ToInt32())
+                    : binding.Id == wParam.ToInt32() && UsesHook(chord));
             if (!matches)
                 continue;
 
@@ -257,20 +222,10 @@ internal sealed class HotKeyWindow : IDisposable
         return 0;
     }
 
-    private void RemoveHook()
-    {
-        _heldWhenRegistered.Clear();
-        if (_hook != 0)
-        {
-            NativeMethods.UnhookWindowsHookEx(_hook);
-            _hook = 0;
-        }
-        GC.KeepAlive(_callback);
-    }
-
     public void Dispose()
     {
-        RemoveHook();
+        _input?.Dispose();
+        _input = null;
         foreach (var binding in _bindings)
         {
             binding.Native.Dispose();

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 
 namespace Screen.App;
 
@@ -48,7 +49,22 @@ internal static class AssemblyPreloadWorker
         // Watchdog guarantees a helper process can never linger even if a scan hangs.
         using var watchdog = new Timer(static _ => Environment.Exit(0), null, WorkerTimeout, Timeout.InfiniteTimeSpan);
         LoadStageAssemblies(stage);
+        if (string.Equals(stage, OcrStage, StringComparison.OrdinalIgnoreCase))
+        {
+            // Assembly.Load only touches managed wrappers. Open the bundled native libraries
+            // in this disposable process as well. No OCR sessions or user data are needed.
+            PreloadNativeLibrary("onnxruntime.dll");
+            PreloadNativeLibrary("libSkiaSharp.dll");
+        }
         return true;
+    }
+
+    private static void PreloadNativeLibrary(string name)
+    {
+        if (NativeLibrary.TryLoad(Path.Combine(AppContext.BaseDirectory, name), out var handle))
+        {
+            NativeLibrary.Free(handle);
+        }
     }
 
     internal static bool TryParseStage(string[] args, out string stage)
@@ -92,9 +108,18 @@ internal static class AssemblyPreloadWorker
         startInfo.ArgumentList.Add(WorkerArgument);
         startInfo.ArgumentList.Add(stage);
 
-        using var process = Process.Start(startInfo);
-        if (process is null)
+        using var process = new Process { StartInfo = startInfo };
+        try
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!process.Start())
+            {
+                return false;
+            }
+        }
+        catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            SimpleLogger.LogWarning($"Unable to start {label} preload helper: {exception.Message}");
             return false;
         }
 

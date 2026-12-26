@@ -17,6 +17,9 @@ internal sealed class LongScreenshotEditorWindow : Window
     private PixelRect _sourceRegion;
     private readonly LongScreenshotHistory _cropHistory = new();
     private readonly ResourceDictionary? _themeResources;
+    private readonly JsonSettingsStore? _settings;
+    private bool _exporting;
+    private Button _finishButton = null!;
     private int _viewRevision;
     private PixelBuffer _originalImage;
     private int _currentFactor;
@@ -41,9 +44,11 @@ internal sealed class LongScreenshotEditorWindow : Window
     private bool _cropping;
     private CaptureTool _toolBeforeCrop = CaptureTool.Rectangle;
 
-    public LongScreenshotEditorWindow(PixelBuffer image, ResourceDictionary? themeResources = null)
+    public LongScreenshotEditorWindow(PixelBuffer image, ResourceDictionary? themeResources = null,
+        JsonSettingsStore? settings = null)
     {
         _sourceImage = image;
+        _settings = settings;
         _sourceRegion = new PixelRect(0, 0, image.Width, image.Height);
         _themeResources = themeResources;
         _originalImage = image;
@@ -120,14 +125,23 @@ internal sealed class LongScreenshotEditorWindow : Window
                 FitWidth();
             }
         };
-        PreviewKeyDown += (_, e) =>
+        PreviewKeyDown += async (_, e) =>
         {
+            if (_exporting)
+            {
+                e.Handled = true;
+                return;
+            }
             if (CaptureKeyboardRouting.PreserveTextInput(e.Key, Keyboard.FocusedElement as DependencyObject))
             {
                 return;
             }
-            if (e.Key == Key.Escape)
+            var modifiers = Keyboard.Modifiers;
+            if (modifiers == ModifierKeys.None && e.Key == Key.Escape)
             {
+                e.Handled = true;
+                if (e.IsRepeat)
+                    return;
                 if (_cropping)
                 {
                     CancelCrop();
@@ -136,18 +150,31 @@ internal sealed class LongScreenshotEditorWindow : Window
                 {
                     Close();
                 }
-                e.Handled = true;
             }
-            else if ((e.Key is Key.Delete or Key.Back) && Keyboard.Modifiers == ModifierKeys.None && _surface.DeleteSelectedAnnotation())
+            else if (_cropping && e.Key == Key.Enter && modifiers == ModifierKeys.None
+                && (Keyboard.FocusedElement is not Button button || button == _cropButton))
+            {
+                e.Handled = true;
+                if (!e.IsRepeat)
+                    ApplyCrop();
+            }
+            else if (modifiers == ModifierKeys.Control && e.Key is Key.C or Key.S)
+            {
+                e.Handled = true;
+                if (!e.IsRepeat)
+                    await ExportAsync(save: e.Key == Key.S);
+            }
+            else if ((e.Key is Key.Delete or Key.Back) && modifiers == ModifierKeys.None && _surface.DeleteSelectedAnnotation())
             {
                 e.Handled = true;
             }
-            else if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control) && e.Key == Key.Z)
+            else if (modifiers == ModifierKeys.Control && e.Key == Key.Z)
             {
                 UndoEdit();
                 e.Handled = true;
             }
-            else if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control) && e.Key == Key.Y)
+            else if ((modifiers == ModifierKeys.Control && e.Key == Key.Y)
+                || (modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && e.Key == Key.Z))
             {
                 RedoEdit();
                 e.Handled = true;
@@ -232,11 +259,11 @@ internal sealed class LongScreenshotEditorWindow : Window
         AddTool(drawingTools, CaptureTool.Text, "text", "文字");
         AddTool(drawingTools, CaptureTool.Number, "number", "序号");
         AddTool(drawingTools, CaptureTool.Mosaic, "mosaic", "马赛克");
-        _cropButton = IconButton("crop", "在当前窗口裁切", (_, _) => BeginCrop());
+        _cropButton = IconButton("crop", "裁切 · Enter 应用 · Esc 取消", (_, _) => BeginCrop());
         tools.Children.Add(_cropButton);
         tools.Children.Add(Separator());
-        tools.Children.Add(IconButton("undo", "撤销", (_, _) => UndoEdit()));
-        tools.Children.Add(IconButton("redo", "重做", (_, _) => RedoEdit()));
+        tools.Children.Add(IconButton("undo", "撤销 · Ctrl+Z", (_, _) => UndoEdit()));
+        tools.Children.Add(IconButton("redo", "重做 · Ctrl+Y / Ctrl+Shift+Z", (_, _) => RedoEdit()));
 
         var topBar = new Grid();
         topBar.ColumnDefinitions.Add(new ColumnDefinition());
@@ -289,7 +316,10 @@ internal sealed class LongScreenshotEditorWindow : Window
             Margin = new Thickness(4, 0, 0, 0),
             Background = Brushes.Transparent
         };
-        actions.Children.Add(TextButton("完成并复制", (_, _) => FinishAndCopy(), primary: true));
+        actions.Children.Add(IconButton("save", "另存为 PNG · Ctrl+S", async (_, _) => await ExportAsync(save: true)));
+        _finishButton = TextButton("完成并复制", async (_, _) => await ExportAsync(save: false, finish: true), primary: true);
+        _finishButton.ToolTip = "复制并关闭 · Ctrl+C 仅复制，保留编辑窗口";
+        actions.Children.Add(_finishButton);
         actions.Children.Add(IconButton("minus", "最小化", (_, _) => WindowState = WindowState.Minimized));
         actions.Children.Add(IconButton("close", "关闭", (_, _) => Close()));
         Grid.SetColumn(actions, 2);
@@ -706,22 +736,63 @@ internal sealed class LongScreenshotEditorWindow : Window
         _cropButton.Foreground = Theme("Brush.TextPrimary", "#1D1D1F");
     }
 
-    private void FinishAndCopy()
+    internal Task<PixelBuffer> RenderExportAsync()
     {
+        _surface.CompletePendingAnnotationEdit();
+        return _surface.RenderLongSelectionAsync(_originalImage, ScaleRect(_surface.Selection, _currentFactor), _currentFactor);
+    }
+
+    private async Task ExportAsync(bool save, bool finish = false)
+    {
+        if (_exporting || _sourceImage is null)
+            return;
+        _exporting = true;
+        string? feedback;
         try
         {
-            var selectionOriginal = ScaleRect(_surface.Selection, _currentFactor);
-            BitmapUtilities.CopyToClipboard(
-                _surface.RenderSelection(_originalImage, selectionOriginal, _currentFactor));
+            var settings = save ? _settings ?? new JsonSettingsStore() : null;
+            var path = settings is null ? null : ScrollCaptureController.PickSavePath(this, settings);
+            if (save && path is null)
+                return;
+
+            _finishButton.Content = save ? "正在保存…" : "正在复制…";
+            IsEnabled = false;
+            var image = await RenderExportAsync();
+            if (_sourceImage is null)
+                return;
+            if (save)
+            {
+                feedback = await ScreenshotFile.SavePngAndRememberDirectoryAsync(image, path!, settings!, "长截图")
+                    ?? "长截图已保存";
+            }
+            else
+            {
+                BitmapUtilities.CopyToClipboard(image);
+                feedback = "长截图已复制";
+            }
         }
         catch (Exception exception)
         {
-            SimpleLogger.LogError("Long screenshot editor copy failed", exception);
-            MessageBox.Show(this, $"长截图复制失败，请重试。\n\n{exception.Message}",
-                "Flick", MessageBoxButton.OK, MessageBoxImage.Warning);
+            var message = save ? "长截图保存失败，请重试。" : "长截图复制失败，可按 Ctrl+S 保存为 PNG。";
+            SimpleLogger.LogError("Long screenshot editor export failed", exception);
+            if (_sourceImage is not null)
+            {
+                IsEnabled = true;
+                MessageBox.Show(this, $"{message}\n\n{exception.Message}", "Flick", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
             return;
         }
-        Close();
+        finally
+        {
+            _exporting = false;
+            IsEnabled = true;
+            _finishButton.Content = "完成并复制";
+        }
+        if (_sourceImage is null)
+            return;
+        if (finish)
+            Close();
+        HintToastWindow.Show(feedback);
     }
 
     private static int WorkingScaleFactor(PixelBuffer image) => WorkingScaleFactor(image.Width, image.Height);

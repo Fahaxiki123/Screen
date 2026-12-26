@@ -10,19 +10,22 @@
 
 **[获取最新稳定版](https://github.com/Fahaxiki123/Screen/releases/latest)** · [全部版本](https://github.com/Fahaxiki123/Screen/releases)
 
-截至 **2026-12-07** 最新发布版本：**2.0.5**。以下程序包、校验文件和源码均对应 `v2.0.5`；后续升级使用上方最新稳定版入口。
+**[下载 Flick 2.0.8 · Windows x64 离线安装包（.exe）](https://github.com/Fahaxiki123/Screen/releases/download/v2.0.8/Flick-2.0.8-win-x64-Setup.exe)** · [版本说明](https://github.com/Fahaxiki123/Screen/releases/tag/v2.0.8) · [SHA-256 校验文件](https://github.com/Fahaxiki123/Screen/releases/download/v2.0.8/SHA256SUMS.txt) · [同版本源码](https://github.com/Fahaxiki123/Screen/tree/v2.0.8)
 
-**[下载 2.0.5 Windows x64 安装包（.exe）](https://github.com/Fahaxiki123/Screen/releases/download/v2.0.5/Flick-2.0.5-win-x64-Setup.exe)** · [版本说明](https://github.com/Fahaxiki123/Screen/releases/tag/v2.0.5) · [SHA-256 校验文件](https://github.com/Fahaxiki123/Screen/releases/download/v2.0.5/SHA256SUMS.txt) · [同版本源码](https://github.com/Fahaxiki123/Screen/tree/v2.0.5)
+支持 Windows 10 21H2（19044）及更新版本的 Windows 10 / Windows 11 x64。安装包内含 .NET 10 Desktop Runtime、Visual C++ 运行库、本地 PaddleOCR 模型与 FFmpeg，无需管理员权限。已安装 2.0.5 及以上版本的用户可以从托盘菜单或设置页选择「检查更新」。升级保留原有配置和 Windows 凭据管理器中的 API 密钥。
 
-离线安装包支持 Windows 10 21H2（19044）及更新版本的 Windows 10 / Windows 11 x64，已完整自包含 .NET Desktop Runtime、Visual C++ 运行库、本地 PaddleOCR 模型与 FFmpeg，无需管理员权限。原有 `%LOCALAPPDATA%\Screen` 设置与 Windows 凭据管理器中的 API 密钥完全保留兼容。已安装 2.0.5 及以上版本后，可直接在托盘菜单或设置页点击「检查更新」完成校验与原地静默升级。
+### 2.0.8 主要更新
 
-### 2.0.5 主要更新
+本次正式版汇总了自 [2.0.5](https://github.com/Fahaxiki123/Screen/releases/tag/v2.0.5) 以来的改进，重点解决快捷键偶发失效、长截图重复拼接、翻译时界面卡顿和录屏偏好丢失。
 
-- **重塑托盘右键菜单与极速磁吸悬停**：移除鼠标悬停误触发的蓝色焦点框以及悬停条投影穿透造成的脏灰模糊块，换装无阴影、无拉伸变形的临界阻尼闭式磁吸滑块（60Hz–300Hz 显示器响应一致）；统一像素级清晰文字渲染、三组清晰分区、垂直居中快捷键，以及「退出」项悬停柔和危险红反馈。
-- **新增应用内自动检查更新与静默原地升级**：接入 GitHub Releases 正式版检测（API 限流时自动回退网页重定向）、受信任 HTTPS 域名白名单逐跳校验与流式 SHA-256 完整性校验；支持启动后每 24 小时静默检查、可点击托盘新版本通知、托盘菜单版本徽章、设置页「启动与更新」开关与更新弹窗，支持忽略指定版本与录屏进行中安全拦截。
-- **NSIS 安装包支持静默原地升级与自动拉起**：新增 `/WAITPID=` 与 `/RELAUNCH=` 参数，温和等待旧版进程自然退出并释放单实例互斥锁后再覆盖文件，升级完成后自动拉起新版 Flick，完整保留原有配置与凭据。
+- **快捷键与启动**　优先模式改用独立输入线程，增加 Windows 原始输入作为备用通道，避免同一次按键重复触发。解锁或唤醒后会刷新注册。选区被其他窗口遮住时，可再按一次原快捷键尝试找回。启动时并行加载设置和界面，截图与 OCR 组件也会分别预载。
+- **长截图**　连续滚动时优先采集选区并缓冲中间画面。根据文字和边框等细节对齐，在重叠区内选择接缝。识别到固定侧栏时只保留一次并延展底色。若两屏缺少可辨认的共同内容，预览会显示「对齐参考」，滚回图中位置即可尝试续接。
+- **截图与贴图**　按 Ctrl+A 选择完整画面，方向键微调选区或选中的标注，按住 Shift 每次移动 10 像素。复制成功后立即收起选区，PNG 在后台保存。贴图支持 Ctrl+C 复制原图、Ctrl+S 保存、Ctrl+0 恢复原始大小，滚轮围绕指针缩放。
+- **文字识别与翻译**　鼠标移到识别或翻译按钮时预热本地模型，预热不会上传图片或文字。裁剪、标注渲染和原位译文排版转到后台。识别失败可直接重试，切换卡片时保留当前选区的原文纠错。
+- **录屏与设置**　准备栏即时记住格式、系统声音、麦克风和点击波纹，取消录制后仍保留。GIF 静音，切回 MP4 后恢复原有声音偏好。倒计时可按 Esc 取消，停止采集后立即释放快捷键。录屏快捷键也能从快捷键页修改。
+- **保存与恢复**　长截图取消另存为后仍可继续保存、复制或编辑。长图编辑器支持 Ctrl+S 保存、Ctrl+C 复制后继续编辑，超长标注图按原分辨率分块导出。录屏预览在导出过程中关闭会先确认。
 
-上一版更新见 [Flick 2.0.4 发布说明](https://github.com/Fahaxiki123/Screen/releases/tag/v2.0.4)。
+部分独占全屏游戏仍可能遮挡选区，遇到这种情况可以试用无边框窗口模式。
 
 ## 已实现的功能
 
@@ -49,11 +52,11 @@
 - Git 和 Git LFS，FFmpeg 二进制通过 Git LFS 保存。
 - 构建安装包时另需 PowerShell 7 和 NSIS 3.12。
 
-复现上方 2.0.5 版本时，使用同版本标签检出。在用于存放项目的父目录中执行以下命令；持续开发可另行使用 `main` 分支。
+复现 2.0.8 正式版时，请在用于存放项目的父目录中执行以下命令。持续开发可使用 `main` 分支。
 
 ```powershell
 git lfs install
-git clone --branch v2.0.5 --single-branch https://github.com/Fahaxiki123/Screen.git 开发工程
+git clone --branch v2.0.8 --single-branch https://github.com/Fahaxiki123/Screen.git 开发工程
 Set-Location 开发工程
 git lfs pull
 ```
@@ -129,12 +132,15 @@ dotnet run --project src/Screen.App/Screen.App.csproj -c Release
 | 恢复穿透贴图 | F1 |
 | 完成截图 | Enter / Ctrl+C |
 | 保存截图 | Ctrl+S |
-| 撤销 / 重做标注 | Ctrl+Z / Ctrl+Y |
+| 选择完整画面 | Ctrl+A |
+| 微调选区或所选标注 | 方向键移动 1 像素，Shift+方向键移动 10 像素 |
+| 撤销 / 重做标注 | Ctrl+Z / Ctrl+Y 或 Ctrl+Shift+Z |
+| 复制贴图 / 保存贴图 / 恢复大小 | Ctrl+C / Ctrl+S / Ctrl+0 |
 | 取消截图 | Esc |
 
 OCR/翻译文本获得焦点时，复制、换行和撤销交给文本框处理。
 
-截图、录屏和恢复贴图均可直接设置 F1–F24。快捷键页可启用「快捷键优先交给 Flick」。此选项会优先处理已设置的组合，系统保留的操作和其他应用的键盘钩子仍可能先收到按键。
+截图、录屏和恢复贴图均可直接设置 F1–F24。快捷键页可启用「快捷键优先交给 Flick」。只匹配设置好的组合，例如设置 F4 时，按住 Shift、Ctrl 或 Alt 再按 F4 不会触发截图。独占全屏游戏可能遮挡选区，可以试用无边框窗口模式。系统保留的操作和其他应用的键盘钩子仍可能先收到按键。
 
 ## 配置和失败恢复
 
